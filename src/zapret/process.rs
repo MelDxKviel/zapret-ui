@@ -1,4 +1,4 @@
-use crate::contracts::{EngineKind, RunningMode, RuntimeStatus, Strategy};
+use crate::contracts::{RunningMode, RuntimeStatus, Strategy};
 use crate::ports::{Runner, ServiceCtl};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -35,7 +35,6 @@ pub(crate) fn ensure_no_interceptor() -> anyhow::Result<()> {
 pub struct ProcessRunner {
     install_dir: PathBuf,
     protected_dir: PathBuf,
-    engine: EngineKind,
     active_child: Arc<Mutex<Option<tokio::process::Child>>>,
     active_strategy_id: Arc<Mutex<Option<String>>>,
     active_started_at: Arc<Mutex<Option<Instant>>>,
@@ -47,19 +46,14 @@ pub struct ProcessRunner {
 
 impl ProcessRunner {
     pub fn new(install_dir: PathBuf) -> Self {
-        Self::new_for_engine(install_dir, EngineKind::Zapret1)
-    }
-
-    pub fn new_for_engine(install_dir: PathBuf, engine: EngineKind) -> Self {
         Self {
             install_dir,
-            protected_dir: crate::zapret::paths::service_install_dir_for_engine(engine),
-            engine,
+            protected_dir: crate::zapret::paths::service_install_dir(),
             active_child: Arc::new(Mutex::new(None)),
             active_strategy_id: Arc::new(Mutex::new(None)),
             active_started_at: Arc::new(Mutex::new(None)),
             process_snapshot: Arc::new(Mutex::new(System::new())),
-            tcp_preflight: engine == EngineKind::Zapret1,
+            tcp_preflight: true,
             interceptor_guard: true,
             service_name: "zapret".to_string(),
         }
@@ -67,6 +61,9 @@ impl ProcessRunner {
 
     pub fn with_service_name(mut self, name: String) -> Self {
         self.service_name = name;
+        // Custom service names are used by isolated test runners. Their file
+        // ownership must also be scoped to the supplied installation directory.
+        self.protected_dir = self.install_dir.clone();
         self
     }
 
@@ -92,70 +89,64 @@ impl ProcessRunner {
     }
 
     fn get_winws_path(&self) -> PathBuf {
-        crate::zapret::paths::engine_executable(&self.install_dir, self.engine)
+        crate::zapret::paths::core_executable(&self.install_dir)
     }
 
-    /// The set of canonical winws.exe paths we consider "ours": the configured
-    /// install dir and the protected machine-wide service dir.
+    /// Canonical paths of managed copies, including an orphaned Windows beta
+    /// process that may have survived a GUI self-update.
     fn owned_winws_paths(&self) -> Vec<PathBuf> {
-        let mut out = Vec::new();
-        let name = crate::zapret::paths::engine_executable_name(self.engine);
-        for cand in [
-            self.install_dir.join("bin").join(name),
-            self.install_dir.join(name),
-            self.protected_dir.join("bin").join(name),
-            self.protected_dir.join(name),
-        ] {
-            if cand.exists() {
-                out.push(cand.canonicalize().unwrap_or(cand));
+        use crate::zapret::{
+            batparse::{WINWS, WINWS2},
+            paths,
+        };
+        let mut dirs = vec![self.install_dir.clone(), self.protected_dir.clone()];
+        if self.service_name == "zapret" {
+            dirs.push(paths::legacy_beta_service_dir());
+            if let Some(root) = crate::app_dirs::root() {
+                dirs.push(root.join("zapret2"));
             }
         }
-        out
+        let mut owned = Vec::new();
+        for dir in dirs {
+            for executable in [
+                dir.join("bin").join(WINWS2),
+                dir.join("bin").join(WINWS),
+                dir.join(WINWS),
+            ] {
+                if let Ok(path) = executable.canonicalize() {
+                    owned.push(path);
+                }
+            }
+        }
+        owned
     }
 
     async fn stoppable_winws_paths(&self) -> anyhow::Result<Vec<PathBuf>> {
-        let service = crate::zapret::service::WindowsServiceCtl::new_for_engine(
-            self.install_dir.clone(),
-            self.engine,
-        )
-        .with_service_name(self.service_name.clone())
-        .with_owned_dir(self.protected_dir.clone());
-        let service_active = service.status().await? != RunningMode::None;
-        if service_active {
-            // This includes legacy services registered against a user directory.
-            // Missing engine identity fails closed instead of killing a service.
-            if service
-                .installed_engine()
-                .await
-                .is_none_or(|engine| engine == self.engine)
-            {
-                return Ok(Vec::new());
-            }
+        let service = crate::zapret::service::WindowsServiceCtl::new(self.install_dir.clone())
+            .with_service_name(self.service_name.clone())
+            .with_owned_dir(self.protected_dir.clone());
+        if service.status().await? != RunningMode::None {
+            // A running service is managed through SCM, including old installations.
+            return Ok(Vec::new());
         }
         Ok(self.owned_winws_paths())
     }
 
-    /// Whether `process` is a winws.exe that belongs to our installation.
     fn is_owned_winws(&self, process: &sysinfo::Process, owned: &[PathBuf]) -> bool {
         let name = process.name().to_string_lossy();
-        let expected = crate::zapret::paths::engine_executable_name(self.engine);
-        if !(name.eq_ignore_ascii_case(expected)
-            || name.eq_ignore_ascii_case(expected.trim_end_matches(".exe")))
+        if !["winws", "winws.exe", "winws2", "winws2.exe"]
+            .iter()
+            .any(|exe| name.eq_ignore_ascii_case(exe))
         {
             return false;
         }
-        match process.exe() {
-            Some(exe) => {
-                let exe_c = exe.canonicalize().unwrap_or(exe.to_path_buf());
-                owned.contains(&exe_c)
-            }
-            // If the path is unreadable, don't claim an arbitrary privileged
-            // winws.exe as ours. Service mode is detected through SCM ownership.
-            None => false,
-        }
+        process.exe().is_some_and(|exe| {
+            let executable = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+            owned.contains(&executable)
+        })
     }
 
-    fn detect_service_running(&self) -> bool {
+    fn running_service(&self) -> Option<(PathBuf, Option<u32>)> {
         use windows_service::{
             service::ServiceAccess,
             service_manager::{ServiceManager, ServiceManagerAccess},
@@ -167,46 +158,43 @@ impl ProcessRunner {
                 &self.service_name,
                 ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG,
             ) {
-                let owned_dirs = [self.install_dir.clone(), self.protected_dir.clone()];
+                let owned_dirs = [
+                    self.install_dir.clone(),
+                    self.protected_dir.clone(),
+                    crate::zapret::paths::legacy_beta_service_dir(),
+                ];
                 let owned = crate::zapret::service::service_belongs_to_dirs(
                     &self.service_name,
                     &service,
                     &owned_dirs,
                 )
                 .unwrap_or(false);
-                if !owned {
-                    return false;
-                }
-                if crate::zapret::service::service_engine(&self.service_name, &service)
-                    .ok()
-                    .flatten()
-                    != Some(self.engine)
-                {
-                    return false;
-                }
-                if let Ok(status) = service.query_status() {
-                    return status.current_state == windows_service::service::ServiceState::Running;
+                if owned {
+                    let status = service.query_status().ok()?;
+                    if status.current_state == windows_service::service::ServiceState::Running {
+                        let image = crate::zapret::service::service_executable(
+                            &self.service_name,
+                            &service,
+                        )
+                        .ok()?;
+                        return Some((image, status.process_id));
+                    }
                 }
             }
         }
-        false
+        None
     }
 }
 
 #[async_trait::async_trait]
 impl Runner for ProcessRunner {
     async fn start(&self, strategy: &Strategy) -> anyhow::Result<u32> {
-        anyhow::ensure!(
-            strategy.engine == self.engine,
-            "Strategy belongs to a different engine"
-        );
         let winws_path = self.get_winws_path();
         anyhow::ensure!(
             winws_path.is_file(),
-            "{} not found at {:?}",
-            crate::zapret::paths::engine_executable_name(self.engine),
-            winws_path
+            "Core executable not found at {winws_path:?}"
         );
+        let executable = winws_path.file_name().unwrap_or_default().to_string_lossy();
         let mut active_child = self.active_child.lock().await;
         // If already running, stop it first
         if active_child.is_some() {
@@ -218,7 +206,7 @@ impl Runner for ProcessRunner {
         // installation, and never start a second interceptor alongside it.
         self.ensure_no_interceptor()?;
 
-        // Match zapret1's service.bat prerequisite; zapret2 does not need it.
+        // Both Flowseal generations run this prerequisite in service.bat.
         // Refuse conflicting processes before attempting machine-wide changes.
         if self.tcp_preflight {
             if let Err(e) = crate::zapret::tcp::ensure_tcp_timestamps_enabled().await {
@@ -227,9 +215,7 @@ impl Runner for ProcessRunner {
         }
 
         // Make sure the user list files winws expects exist (service.bat does this too).
-        if self.engine == EngineKind::Zapret1 {
-            crate::zapret::batparse::ensure_user_lists(&self.install_dir)?;
-        }
+        crate::zapret::batparse::ensure_user_lists(&self.install_dir)?;
 
         // winws.exe is launched with bin/ as the working directory (matches the .bat: `cd /d %BIN%`).
         let bin_dir = winws_path
@@ -261,7 +247,8 @@ impl Runner for ProcessRunner {
         // UiEvent::LogLine: that stamps every line with a local timestamp +
         // level, persists it to app.log and still reaches the in-app Logs page
         // via the UiWriter broadcast.
-        let engine = self.engine;
+        let log_executable = executable.to_string();
+        let stderr_executable = log_executable.clone();
         if let Some(stdout) = child.stdout.take() {
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout);
@@ -273,10 +260,7 @@ impl Runner for ProcessRunner {
                     let line = String::from_utf8_lossy(&buf);
                     let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
                     if !trimmed.is_empty() {
-                        match engine {
-                            EngineKind::Zapret1 => tracing::info!(target: "winws", "{}", trimmed),
-                            EngineKind::Zapret2 => tracing::info!(target: "winws2", "{}", trimmed),
-                        }
+                        tracing::info!(target: "winws", executable = %log_executable, "{}", trimmed);
                     }
                     buf.clear();
                 }
@@ -294,10 +278,7 @@ impl Runner for ProcessRunner {
                     let line = String::from_utf8_lossy(&buf);
                     let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
                     if !trimmed.is_empty() {
-                        match engine {
-                            EngineKind::Zapret1 => tracing::warn!(target: "winws", "{}", trimmed),
-                            EngineKind::Zapret2 => tracing::warn!(target: "winws2", "{}", trimmed),
-                        }
+                        tracing::warn!(target: "winws", executable = %stderr_executable, "{}", trimmed);
                     }
                     buf.clear();
                 }
@@ -311,11 +292,11 @@ impl Runner for ProcessRunner {
         match timeout(Duration::from_millis(200), child.wait()).await {
             Ok(Ok(status)) => anyhow::bail!(
                 "{} exited during startup ({status}); inspect the core log for its argument or driver error",
-                crate::zapret::paths::engine_executable_name(self.engine)
+                executable
             ),
             Ok(Err(error)) => anyhow::bail!(
                 "Failed to verify {} startup: {error}",
-                crate::zapret::paths::engine_executable_name(self.engine)
+                executable
             ),
             Err(_) => {}
         }
@@ -448,9 +429,14 @@ impl Runner for ProcessRunner {
         }
 
         // 2. Windows service.
-        if mode == RunningMode::None && self.detect_service_running() {
+        let service = (mode == RunningMode::None)
+            .then(|| self.running_service())
+            .flatten();
+        if let Some((_, pid)) = &service {
             mode = RunningMode::SystemService;
+            winws_pid = *pid;
         }
+        let mut active_path = service.as_ref().map(|(path, _)| path.clone());
 
         // 3. Take at most one process snapshot when we need fallback detection or
         //    OS-derived uptime. While our own child is alive, the monotonic start
@@ -463,23 +449,32 @@ impl Runner for ProcessRunner {
             let mut exact_pid = None;
             for (pid, process) in sys.processes() {
                 if self.is_owned_winws(process, &owned) {
-                    let observed = (pid.as_u32(), process.run_time());
-                    first_owned.get_or_insert(observed);
+                    let observed = (
+                        pid.as_u32(),
+                        process.run_time(),
+                        process.exe().map(PathBuf::from),
+                    );
                     if Some(pid.as_u32()) == winws_pid {
                         exact_pid = Some(observed);
                         break;
                     }
+                    first_owned.get_or_insert(observed);
                 }
             }
-            let observed = exact_pid.or(first_owned);
+            let observed = if winws_pid.is_some() {
+                exact_pid
+            } else {
+                first_owned
+            };
             if mode == RunningMode::None {
-                if let Some((pid, run_time)) = observed {
+                if let Some((pid, run_time, executable)) = observed {
                     winws_pid = Some(pid);
+                    active_path = executable;
                     mode = RunningMode::UserProcess;
                     uptime_secs = Some(run_time);
                 }
             } else if uptime_secs.is_none() {
-                uptime_secs = observed.map(|(_, run_time)| run_time);
+                uptime_secs = observed.map(|(_, run_time, _)| run_time);
             }
         }
 
@@ -487,12 +482,11 @@ impl Runner for ProcessRunner {
         let detected_strategy = if mode == RunningMode::None {
             None
         } else if mode == RunningMode::SystemService {
-            std::fs::read_to_string(
-                crate::zapret::paths::service_install_dir_for_engine(self.engine)
-                    .join(".zapret-ui-strategy"),
-            )
-            .ok()
-            .map(|id| id.trim().to_string())
+            active_path
+                .as_deref()
+                .and_then(crate::zapret::service::core_dir_for_image)
+                .and_then(|dir| std::fs::read_to_string(dir.join(".zapret-ui-strategy")).ok())
+                .map(|id| id.trim().to_string())
         } else {
             active_strategy_id
         };
@@ -502,7 +496,21 @@ impl Runner for ProcessRunner {
             installed_version: version,
             running_mode: mode,
             active_strategy: detected_strategy,
-            active_engine: (mode != RunningMode::None).then_some(self.engine),
+            core_executable: crate::zapret::batparse::executable_name(&self.install_dir),
+            active_executable: if let Some(path) = active_path {
+                path.file_name().and_then(|name| {
+                    [
+                        crate::zapret::batparse::WINWS2,
+                        crate::zapret::batparse::WINWS,
+                    ]
+                    .into_iter()
+                    .find(|exe| name.eq_ignore_ascii_case(exe))
+                })
+            } else if mode != RunningMode::None {
+                crate::zapret::batparse::executable_name(&self.install_dir)
+            } else {
+                None
+            },
             winws_pid,
             service_installed: false,
             uptime_secs,
@@ -547,10 +555,9 @@ mod tests {
         };
         let mut owned_child = spawn(&exe);
         let mut foreign_child = spawn(&foreign_exe);
-        let mut runner =
-            ProcessRunner::new_for_engine(root.path().join("user"), EngineKind::Zapret2)
-                .with_service_name("zapret-test-protected-orphan".into())
-                .with_tcp_preflight(false);
+        let mut runner = ProcessRunner::new(root.path().join("user"))
+            .with_service_name("zapret-test-protected-orphan".into())
+            .with_tcp_preflight(false);
         runner.protected_dir = protected;
         assert_eq!(runner.detect_running().await.winws_pid, owned_child.id());
         runner.stop().await.unwrap();

@@ -1,17 +1,9 @@
 //! Strategy connectivity tester — the in-app equivalent of Flowseal's
 //! `utils/test zapret.ps1`.
 //!
-//! For every strategy it (1) starts winws with that preset via the shared
-//! [`Runner`], (2) waits for the desync engine to initialise, (3) probes a set
-//! of normally-blocked HTTPS endpoints, and (4) scores the strategy by how many
-//! endpoints became reachable (tie-broken by average latency). The strategy
-//! with the highest score wins and is reported back so the UI can auto-select
-//! it.
-//!
-//! Endpoints come from the installed `utils/targets.txt` (same file the upstream
-//! script reads); if it is missing we fall back to a built-in Discord/YouTube/
-//! Google/Cloudflare list. `PING:` ICMP-only entries are ignored — we only do
-//! TLS/HTTP reachability, which is what actually exercises the DPI bypass.
+//! Windows scores the standard Flowseal HTTP/TLS and ICMP checks. macOS
+//! uses the platform's HTTPS reachability probes. Both use the shared Runner
+//! to start a strategy and release it before moving on to the next candidate.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,17 +13,23 @@ use std::time::{Duration, Instant};
 use crate::contracts::{AutoEngageOutcome, Strategy, StrategyTestResult};
 use crate::ports::{Runner, StrategyTester, TestProgressCb, TestResultCb};
 
-/// How long to let winws settle before probing (matches the upstream 5s wait).
+#[cfg(windows)]
+use super::windows_probe::{HttpCheck, ProbeResults, StandardProbe};
+
+/// Let the core settle after a confirmed start.
+#[cfg(windows)]
+const INIT_WAIT: Duration = Duration::from_millis(300);
+#[cfg(not(windows))]
 const INIT_WAIT: Duration = Duration::from_secs(4);
-/// Per-endpoint request timeout.
+#[cfg(not(windows))]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Quick verification and macOS auto-engage threshold. Windows full scans use
-/// per-endpoint improvements against a measured baseline instead.
+/// macOS auto-engage and quick verification threshold.
+#[cfg(not(windows))]
 const AUTO_ENGAGE_MIN_PCT: u32 = 50;
 
 /// Built-in endpoints used when `utils/targets.txt` is absent. Kept in sync
 /// with the upstream defaults (HTTPS targets only).
-const DEFAULT_TARGETS: &[&str] = &[
+pub(super) const DEFAULT_TARGETS: &[&str] = &[
     "https://discord.com",
     "https://gateway.discord.gg",
     "https://cdn.discordapp.com",
@@ -58,7 +56,7 @@ pub struct ConnectivityTester {
 }
 
 #[cfg(all(test, windows))]
-type MockProbe = Arc<dyn Fn() -> Vec<Option<u32>> + Send + Sync>;
+type MockProbe = Arc<dyn Fn() -> ProbeResults + Send + Sync>;
 
 impl ConnectivityTester {
     pub fn new(runner: Arc<dyn Runner>, install_dir: PathBuf) -> Self {
@@ -80,6 +78,7 @@ impl ConnectivityTester {
     }
 
     /// Load HTTPS endpoints from `utils/targets.txt`, falling back to defaults.
+    #[cfg(not(windows))]
     fn load_targets(&self) -> Vec<String> {
         let path = self.install_dir.join("utils").join("targets.txt");
         let mut out = Vec::new();
@@ -109,6 +108,7 @@ impl ConnectivityTester {
     }
 
     /// Probe every target concurrently; return (ok_count, avg_latency_ms).
+    #[cfg(not(windows))]
     async fn probe(&self, targets: &[String], cancel: &AtomicBool) -> (u32, u32) {
         match self.probe_endpoints(targets, cancel).await {
             Ok(endpoints) => summarize(&endpoints),
@@ -120,15 +120,12 @@ impl ConnectivityTester {
     }
 
     /// Keep endpoint identity: two equal totals can hide a newly broken service.
+    #[cfg(not(windows))]
     async fn probe_endpoints(
         &self,
         targets: &[String],
         cancel: &AtomicBool,
     ) -> anyhow::Result<Vec<Option<u32>>> {
-        #[cfg(all(test, windows))]
-        if let Some(probe) = &self.probe_override {
-            return Ok(probe());
-        }
         // A fresh client per strategy so connections aren't reused across the
         // winws restart that happens between strategies.
         let client = reqwest::Client::builder()
@@ -185,12 +182,9 @@ impl ConnectivityTester {
         if status.running_mode != crate::contracts::RunningMode::UserProcess {
             return Ok(None);
         }
-        let prior = candidates.iter().find(|candidate| {
-            status.active_strategy.as_deref() == Some(candidate.id.as_str())
-                && status
-                    .active_engine
-                    .is_none_or(|engine| engine == candidate.engine)
-        });
+        let prior = candidates
+            .iter()
+            .find(|candidate| status.active_strategy.as_deref() == Some(candidate.id.as_str()));
         match prior {
             Some(strategy) => Ok(Some(strategy.clone())),
             None => anyhow::bail!(
@@ -225,13 +219,25 @@ impl ConnectivityTester {
         }
     }
 
+    async fn probe_windows(
+        &self,
+        probe: &StandardProbe,
+        cancel: &AtomicBool,
+    ) -> anyhow::Result<ProbeResults> {
+        #[cfg(test)]
+        if let Some(mock) = &self.probe_override {
+            return Ok(mock());
+        }
+        probe.run(cancel).await
+    }
+
     async fn scan_windows(
         &self,
         strategies: &[Strategy],
         on_each: TestResultCb,
         on_progress: &TestProgressCb,
     ) -> anyhow::Result<Vec<StrategyTestResult>> {
-        let targets = self.load_targets();
+        let probe = StandardProbe::load(&self.install_dir)?;
         let mut baseline = None;
         let mut results = Vec::new();
         for (index, strategy) in strategies.iter().enumerate() {
@@ -248,21 +254,20 @@ impl ConnectivityTester {
             if self.cancel.load(Ordering::SeqCst) {
                 break;
             }
-            // This barrier is mandatory across both engines and after failed
+            // This barrier is mandatory between candidates and after failed
             // starts; never attach a second driver when stop has failed.
             self.runner.stop().await?;
             if baseline.is_none() {
                 if !wait_cancellable(self.settle_wait, &self.cancel).await {
                     break;
                 }
-                baseline = Some(self.probe_endpoints(&targets, &self.cancel).await?);
+                baseline = Some(self.probe_windows(&probe, &self.cancel).await?);
                 if self.cancel.load(Ordering::SeqCst) {
                     break;
                 }
                 tracing::info!(
-                    "Strategy baseline without bypass: {}/{} reachable",
-                    summarize(baseline.as_ref().unwrap()).0,
-                    targets.len()
+                    "Successful HTTP/TLS checks without bypass: {}",
+                    baseline.as_ref().unwrap().summarize().0
                 );
                 on_progress(index as u32 + 1, strategies.len() as u32, &strategy.id);
                 if self.cancel.load(Ordering::SeqCst) {
@@ -279,9 +284,17 @@ impl ConnectivityTester {
                         == crate::contracts::RunningMode::None
                     {
                         tracing::warn!("Strategy {} exited before probing", strategy.id);
-                        vec![None; targets.len()]
+                        probe.failed_start()
                     } else {
-                        self.probe_endpoints(&targets, &self.cancel).await?
+                        let checks = self.probe_windows(&probe, &self.cancel).await?;
+                        if self.runner.detect_running().await.running_mode
+                            == crate::contracts::RunningMode::None
+                        {
+                            tracing::warn!("Strategy {} exited while probing", strategy.id);
+                            probe.failed_start()
+                        } else {
+                            checks
+                        }
                     }
                 }
                 Err(error) => {
@@ -289,7 +302,7 @@ impl ConnectivityTester {
                         return Err(error);
                     }
                     tracing::warn!("Failed to start strategy {}: {error:#}", strategy.id);
-                    vec![None; targets.len()]
+                    probe.failed_start()
                 }
             };
             self.runner.stop().await?;
@@ -298,10 +311,13 @@ impl ConnectivityTester {
             }
             let result = score(strategy, baseline, &endpoints);
             tracing::info!(
-                "{}: {}/{} reachable, +{} / -{} against baseline, avg {} ms",
+                "{}: {}/{} HTTP/TLS, {} unsupported, ping {}/{}, +{} / -{} against baseline, avg {} ms",
                 strategy.id,
                 result.ok,
                 result.total,
+                endpoints.stats.unsupported,
+                endpoints.stats.ping_ok,
+                endpoints.stats.ping_total,
                 result.improved,
                 result.regressed,
                 result.avg_latency_ms
@@ -316,6 +332,7 @@ impl ConnectivityTester {
     }
 }
 
+#[cfg(not(windows))]
 fn summarize(endpoints: &[Option<u32>]) -> (u32, u32) {
     let count = endpoints.iter().flatten().count() as u32;
     let sum: u64 = endpoints.iter().flatten().map(|ms| *ms as u64).sum();
@@ -332,62 +349,48 @@ fn authorization_cancelled(error: &anyhow::Error) -> bool {
 #[cfg(windows)]
 fn score(
     strategy: &Strategy,
-    baseline: &[Option<u32>],
-    endpoints: &[Option<u32>],
+    baseline: &ProbeResults,
+    endpoints: &ProbeResults,
 ) -> StrategyTestResult {
-    let (ok, avg_latency_ms) = summarize(endpoints);
-    let improved = baseline
-        .iter()
-        .zip(endpoints)
-        .filter(|(before, after)| before.is_none() && after.is_some())
-        .count() as u32;
-    let regressed = baseline
-        .iter()
-        .zip(endpoints)
-        .filter(|(before, after)| before.is_some() && after.is_none())
-        .count() as u32;
+    let (ok, avg_latency_ms) = endpoints.summarize();
+    let (mut improved, mut regressed) = (0, 0);
+    for (before, after) in baseline.http.iter().zip(&endpoints.http) {
+        match (before, after) {
+            (HttpCheck::Failed, HttpCheck::Reachable(_)) => improved += 1,
+            (HttpCheck::Reachable(_), HttpCheck::Failed) => regressed += 1,
+            _ => {}
+        }
+    }
     StrategyTestResult {
-        engine: strategy.engine,
         id: strategy.id.clone(),
         display_name: strategy.display_name.clone(),
-        baseline_ok: summarize(baseline).0,
+        baseline_ok: baseline.summarize().0,
         improved,
         regressed,
+        windows_checks: Some(endpoints.stats),
         ok,
-        total: endpoints.len() as u32,
+        total: endpoints.http.len() as u32 - endpoints.stats.unsupported,
         avg_latency_ms,
         rank: 0,
     }
 }
 
-#[cfg(windows)]
-fn rank_results(results: &mut [StrategyTestResult]) {
-    // Stable sorting preserves last-known-good priority for identical scores.
+pub(crate) fn rank_results(results: &mut [StrategyTestResult]) {
     results.sort_by(|a, b| {
-        b.eligible()
-            .cmp(&a.eligible())
-            .then_with(|| {
-                let a_net = i64::from(a.improved) - i64::from(a.regressed);
-                let b_net = i64::from(b.improved) - i64::from(b.regressed);
-                b_net.cmp(&a_net)
-            })
-            .then_with(|| b.ok.cmp(&a.ok))
-            .then_with(|| a.regressed.cmp(&b.regressed))
-            .then_with(|| a.avg_latency_ms.cmp(&b.avg_latency_ms))
-    });
-    for (index, result) in results.iter_mut().enumerate() {
-        result.rank = index as u32 + 1;
-    }
-}
-
-#[cfg(not(windows))]
-fn rank_results(results: &mut [StrategyTestResult]) {
-    // Preserve macOS reachability/latency ordering; it does not use a baseline.
-    results.sort_by(|a, b| {
-        b.ok.cmp(&a.ok).then_with(|| {
-            let latency = |ms| if ms == 0 { u32::MAX } else { ms };
-            latency(a.avg_latency_ms).cmp(&latency(b.avg_latency_ms))
-        })
+        let avg = |result: &StrategyTestResult| {
+            if result.ok == 0 {
+                u32::MAX
+            } else {
+                result.avg_latency_ms
+            }
+        };
+        let ping =
+            |result: &StrategyTestResult| result.windows_checks.map_or(0, |stats| stats.ping_ok);
+        // Flowseal standard mode sorts by HTTP/TLS successes, then ping.
+        // Latency breaks any remaining tie before the original candidate order.
+        b.ok.cmp(&a.ok)
+            .then_with(|| ping(b).cmp(&ping(a)))
+            .then_with(|| avg(a).cmp(&avg(b)))
     });
     for (index, result) in results.iter_mut().enumerate() {
         result.rank = index as u32 + 1;
@@ -469,7 +472,6 @@ impl StrategyTester for ConnectivityTester {
                 let result = StrategyTestResult {
                     id: strategy.id.clone(),
                     display_name: strategy.display_name.clone(),
-                    engine: strategy.engine,
                     ok: 0,
                     total: targets.len() as u32,
                     avg_latency_ms: 0,
@@ -503,7 +505,6 @@ impl StrategyTester for ConnectivityTester {
             let result = StrategyTestResult {
                 id: strategy.id.clone(),
                 display_name: strategy.display_name.clone(),
-                engine: strategy.engine,
                 ok,
                 total: targets.len() as u32,
                 avg_latency_ms,
@@ -557,9 +558,7 @@ impl StrategyTester for ConnectivityTester {
             for result in results.iter().filter(|result| result.eligible()) {
                 let strategy = candidates
                     .iter()
-                    .find(|candidate| {
-                        candidate.id == result.id && candidate.engine == result.engine
-                    })
+                    .find(|candidate| candidate.id == result.id)
                     .expect("scan results belong to the supplied candidates");
                 // A previously tested candidate may fail on restart. Always
                 // release it before considering the next ranked candidate.
@@ -660,7 +659,6 @@ impl StrategyTester for ConnectivityTester {
                     StrategyTestResult {
                         id: strategy.id.clone(),
                         display_name: strategy.display_name.clone(),
-                        engine: strategy.engine,
                         total: targets.len() as u32,
                         ..Default::default()
                     },
@@ -689,7 +687,6 @@ impl StrategyTester for ConnectivityTester {
                 StrategyTestResult {
                     id: strategy.id.clone(),
                     display_name: strategy.display_name.clone(),
-                    engine: strategy.engine,
                     ok,
                     total: targets.len() as u32,
                     avg_latency_ms: avg,
@@ -747,6 +744,17 @@ impl StrategyTester for ConnectivityTester {
         Ok(AutoEngageOutcome::NoneWorking)
     }
 
+    #[cfg(windows)]
+    async fn verify(&self) -> anyhow::Result<bool> {
+        let cancellation = AtomicBool::new(false);
+        tokio::time::sleep(self.settle_wait).await;
+        let probe = StandardProbe::load(&self.install_dir)?;
+        let checks = self.probe_windows(&probe, &cancellation).await?;
+        let (ok, _) = checks.summarize();
+        Ok(ok > 0)
+    }
+
+    #[cfg(not(windows))]
     async fn verify(&self) -> anyhow::Result<bool> {
         // The bypass is already running the strategy under test — we don't touch
         // the runner, just let it settle, then probe the same endpoints.
@@ -772,7 +780,7 @@ impl StrategyTester for ConnectivityTester {
     }
 }
 
-async fn wait_cancelled(cancel: &AtomicBool) {
+pub(super) async fn wait_cancelled(cancel: &AtomicBool) {
     while !cancel.load(Ordering::SeqCst) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -785,7 +793,8 @@ async fn wait_cancellable(dur: Duration, cancel: &AtomicBool) -> bool {
         if cancel.load(Ordering::SeqCst) {
             return false;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(100).min(dur.saturating_sub(started.elapsed())))
+            .await;
     }
     !cancel.load(Ordering::SeqCst)
 }
@@ -860,7 +869,6 @@ mod tests {
 
     fn strategy() -> Strategy {
         Strategy {
-            engine: Default::default(),
             id: "test".into(),
             display_name: "test".into(),
             category: Category::Other,
@@ -875,7 +883,10 @@ mod tests {
         #[cfg(windows)]
         let tester = ConnectivityTester {
             settle_wait: Duration::ZERO,
-            probe_override: Some(Arc::new(|| vec![None; DEFAULT_TARGETS.len()])),
+            probe_override: Some(Arc::new(|| ProbeResults {
+                http: vec![HttpCheck::Failed; DEFAULT_TARGETS.len()],
+                ..Default::default()
+            })),
             ..tester
         };
         tester

@@ -42,11 +42,6 @@ fn telegram_relay_defaults_on_and_preserves_explicit_opt_out_and_custom_domains(
 #[test]
 fn test_config_default() {
     let config = AppConfig::default();
-    assert!(!config.zapret2_enabled);
-    assert_eq!(
-        config.effective_engine_mode(),
-        contracts::EngineMode::Zapret1
-    );
     assert_eq!(config.last_strategy, None);
     assert!(!config.autostart);
     assert!(config.autoupdate_check);
@@ -142,7 +137,8 @@ fn test_config_fallback_on_corrupt() {
 #[tokio::test]
 async fn test_state_get_and_set_status() {
     let initial_status = RuntimeStatus {
-        active_engine: None,
+        active_executable: None,
+        core_executable: None,
         installed: false,
         installed_version: None,
         running_mode: RunningMode::None,
@@ -160,7 +156,8 @@ async fn test_state_get_and_set_status() {
 
     // Update status using set_status
     let new_status = RuntimeStatus {
-        active_engine: None,
+        active_executable: None,
+        core_executable: None,
         installed: true,
         installed_version: Some("v1.0.0".to_string()),
         running_mode: RunningMode::UserProcess,
@@ -245,203 +242,27 @@ fn corrupt_config_diagnostics_do_not_log_proxy_secrets() {
 }
 
 #[test]
-fn engine_preferences_roundtrip_and_preserve_legacy_configuration() {
-    use contracts::{EngineKind, EngineMode, StrategyTestResult};
-    let dir = tempdir().unwrap();
+fn retired_beta_preferences_load_without_affecting_the_main_core() {
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    let mut config = AppConfig {
-        last_strategy: Some("general (ALT2)".into()),
-        simple_last_good: Some("general (ALT2)".into()),
-        favorites: vec!["general (ALT2)".into()],
-        install_dir_override: Some(dir.path().join("legacy-core")),
-        theme: Theme::Dark,
-        language: Language::En,
-        telegram_autostart: true,
-        ..Default::default()
-    };
-    let mut legacy = toml::Value::try_from(&config).unwrap();
-    for key in [
-        "zapret2_enabled",
-        "engine_mode",
-        "zapret2_install_dir_override",
-        "strategy_test_results",
-    ] {
-        legacy.as_table_mut().unwrap().remove(key);
-    }
-    fs::write(&path, toml::to_string(&legacy).unwrap()).unwrap();
-    let loaded = AppConfig::load_from_path(&path);
-    assert_eq!(loaded, config);
-    assert_eq!(loaded.engine_mode, EngineMode::Zapret1);
-    assert!(!loaded.zapret2_enabled);
-    assert_ne!(
-        loaded.engine_install_dir(EngineKind::Zapret2),
-        loaded.install_dir()
-    );
-    config.engine_mode = EngineMode::Auto;
-    config.zapret2_enabled = true;
-    config.zapret2_install_dir_override = Some(dir.path().join("second-core"));
-    config.strategy_test_results = vec![StrategyTestResult {
-        id: "zapret2:multisplit".into(),
-        engine: EngineKind::Zapret2,
-        baseline_ok: 1,
-        improved: 2,
-        ok: 3,
-        total: 3,
-        avg_latency_ms: 42,
-        rank: 1,
-        ..Default::default()
-    }];
-    config.save_to_path(&path).unwrap();
-    assert_eq!(AppConfig::load_from_path(&path), config);
-    assert!(!path.with_extension("toml.bak").exists());
-}
-
-#[test]
-fn zapret2_beta_defaults_off_without_erasing_saved_preferences() {
-    use contracts::{EngineKind, EngineMode};
-    let directory = tempdir().unwrap();
-    let path = directory.path().join("config.toml");
-    let saved = AppConfig {
-        engine_mode: EngineMode::Auto,
+    let config = AppConfig {
+        install_dir_override: Some(dir.path().join("main")),
         last_strategy: Some("zapret2:multisplit".into()),
         simple_last_good: Some("zapret2:multisplit".into()),
         favorites: vec!["general".into(), "zapret2:user-custom".into()],
-        zapret2_install_dir_override: Some(directory.path().join("beta-core")),
-        ..Default::default()
+        ..AppConfig::default()
     };
-    let mut old = toml::Value::try_from(&saved).unwrap();
-    old.as_table_mut().unwrap().remove("zapret2_enabled");
-    fs::write(&path, toml::to_string(&old).unwrap()).unwrap();
-    let mut loaded = AppConfig::load_from_path(&path);
-    assert_eq!(loaded, saved);
-    assert!(!loaded.zapret2_enabled);
-    assert_eq!(loaded.engine_mode, EngineMode::Auto);
-    assert_eq!(loaded.effective_engine_mode(), EngineMode::Zapret1);
-    assert_eq!(
-        loaded.engine_install_dir(EngineKind::Zapret2),
-        directory.path().join("beta-core")
+    let legacy = format!(
+        "{}\nzapret2_enabled = true\nengine_mode = \"Zapret2\"\nzapret2_install_dir_override = \"beta\"\n",
+        toml::to_string(&config).unwrap()
     );
-    loaded.save_to_path(&path).unwrap();
-    assert_eq!(AppConfig::load_from_path(&path), saved);
+    // Insert the old keys before any TOML table.
+    let (main, retired) = legacy.rsplit_once("\nzapret2_enabled").unwrap();
+    std::fs::write(&path, format!("zapret2_enabled{retired}{main}")).unwrap();
 
-    loaded.zapret2_enabled = true;
-    loaded.save_to_path(&path).unwrap();
-    let enabled = AppConfig::load_from_path(&path);
-    assert_eq!(enabled, loaded);
-    assert!(enabled.zapret2_enabled);
-    assert_eq!(enabled.engine_mode, EngineMode::Auto);
-    assert_eq!(enabled.effective_engine_mode(), EngineMode::Zapret1);
-    assert_eq!(enabled.favorites, saved.favorites);
-    assert_eq!(enabled.last_strategy, saved.last_strategy);
-}
-
-#[test]
-fn only_an_explicit_enabled_zapret2_selection_changes_the_default_engine() {
-    use contracts::EngineMode;
-    for engine_mode in [EngineMode::Zapret1, EngineMode::Zapret2, EngineMode::Auto] {
-        let mut config = AppConfig {
-            engine_mode,
-            ..Default::default()
-        };
-        assert_eq!(config.effective_engine_mode(), EngineMode::Zapret1);
-        assert_eq!(config.engine_mode, engine_mode);
-        config.zapret2_enabled = true;
-        let expected = if engine_mode == EngineMode::Zapret2 {
-            EngineMode::Zapret2
-        } else {
-            EngineMode::Zapret1
-        };
-        assert_eq!(config.effective_engine_mode(), expected);
-        config.zapret2_enabled = false;
-        assert_eq!(config.effective_engine_mode(), EngineMode::Zapret1);
-        assert_eq!(config.engine_mode, engine_mode);
-    }
-}
-
-#[test]
-fn legacy_strategy_defaults_to_zapret1() {
-    let strategy: contracts::Strategy = serde_json::from_str(
-        r#"{
-        "id":"general", "display_name":"general", "category":"Mixed", "description":"",
-        "winws_args":[], "requires_lists":[]
-    }"#,
-    )
-    .unwrap();
-    assert_eq!(strategy.engine, contracts::EngineKind::Zapret1);
-}
-
-#[cfg(windows)]
-#[test]
-fn engine_directories_reject_same_or_nested_installations() {
-    let dir = tempdir().unwrap();
-    let mut config = AppConfig {
-        install_dir_override: Some(dir.path().join("one")),
-        zapret2_install_dir_override: Some(dir.path().join("two")),
-        ..Default::default()
-    };
-    config.validate_engine_directories().unwrap();
-    for path in [
-        dir.path().join("one"),
-        dir.path().join("one/child"),
-        dir.path().to_path_buf(),
-    ] {
-        config.zapret2_install_dir_override = Some(path);
-        assert!(
-            config.validate_engine_directories().is_err(),
-            "overlapping installation was accepted: {:?}",
-            config.zapret2_install_dir_override
-        );
-    }
-}
-
-#[cfg(windows)]
-#[test]
-fn missing_engine_paths_resolve_their_existing_parent_aliases() {
-    let dir = tempfile::Builder::new()
-        .prefix("zapret engine directories ")
-        .tempdir()
-        .unwrap();
-    let canonical = dir.path().canonicalize().unwrap();
-    let first = canonical.join("one");
-    assert!(!first.exists());
-    for second in [
-        dir.path().join("one"),
-        dir.path().join("one/child"),
-        dir.path().to_path_buf(),
-    ] {
-        let config = AppConfig {
-            install_dir_override: Some(first.clone()),
-            zapret2_install_dir_override: Some(second.clone()),
-            ..Default::default()
-        };
-        assert!(
-            config.validate_engine_directories().is_err(),
-            "overlapping installation was accepted: {first:?}, {second:?}"
-        );
-    }
-    let separate = AppConfig {
-        install_dir_override: Some(first),
-        zapret2_install_dir_override: Some(dir.path().join("two")),
-        ..Default::default()
-    };
-    separate.validate_engine_directories().unwrap();
-}
-
-#[cfg(windows)]
-#[test]
-fn zapret2_work_directory_cannot_overlap_zapret1() {
-    let dir = tempdir().unwrap();
-    let mut config = AppConfig {
-        install_dir_override: Some(dir.path().join("one")),
-        zapret2_install_dir_override: Some(dir.path().join("two")),
-        ..Default::default()
-    };
-    config.validate_engine_directories().unwrap();
-    for path in [
-        dir.path().join("two-work"),
-        dir.path().join("two-work/child"),
-    ] {
-        config.install_dir_override = Some(path);
-        assert!(config.validate_engine_directories().is_err());
-    }
+    let loaded = AppConfig::load_from_path(&path);
+    assert_eq!(loaded.install_dir(), dir.path().join("main"));
+    assert_eq!(loaded.last_strategy, None);
+    assert_eq!(loaded.simple_last_good, None);
+    assert_eq!(loaded.favorites, ["general"]);
 }

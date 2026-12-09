@@ -47,15 +47,6 @@ impl Language {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
-    /// Records an explicit Windows zapret2 beta selection. Kept for compatibility
-    /// with older configs where disabling beta left a saved zapret2 preference.
-    #[serde(default)]
-    pub zapret2_enabled: bool,
-    #[serde(default)]
-    pub engine_mode: crate::contracts::EngineMode,
-    #[serde(default)]
-    pub zapret2_install_dir_override: Option<PathBuf>,
-    /// Most recent completed scan, including its baseline and engine identities.
     #[serde(default)]
     pub strategy_test_results: Vec<crate::contracts::StrategyTestResult>,
     #[serde(default = "default_true")]
@@ -118,9 +109,6 @@ pub fn default_install_dir() -> Option<PathBuf> {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            zapret2_enabled: false,
-            engine_mode: crate::contracts::EngineMode::default(),
-            zapret2_install_dir_override: None,
             strategy_test_results: Vec::new(),
             show_telegram_proxy: true,
             telegram_autostart: false,
@@ -142,67 +130,6 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// GUI selection is always one engine. Preserve legacy Auto in stored data,
-    /// but resolve it to zapret1 rather than silently testing across both cores.
-    pub fn effective_engine_mode(&self) -> crate::contracts::EngineMode {
-        if self.zapret2_enabled && self.engine_mode == crate::contracts::EngineMode::Zapret2 {
-            crate::contracts::EngineMode::Zapret2
-        } else {
-            crate::contracts::EngineMode::Zapret1
-        }
-    }
-
-    #[cfg(windows)]
-    pub fn validate_engine_directories(&self) -> anyhow::Result<()> {
-        fn resolved(path: &Path) -> anyhow::Result<String> {
-            let absolute = std::path::absolute(path)?;
-            // Resolve the existing prefix even before an installation exists.
-            // Otherwise a short name (RUNNER~1) or junction in that prefix can
-            // compare differently from an existing, fully canonicalized parent.
-            let mut resolved = None;
-            for ancestor in absolute.ancestors() {
-                match ancestor.canonicalize() {
-                    Ok(parent) => {
-                        resolved = Some(parent.join(absolute.strip_prefix(ancestor)?));
-                        break;
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            let path =
-                resolved.ok_or_else(|| anyhow::anyhow!("Cannot resolve installation path"))?;
-            Ok(path
-                .to_string_lossy()
-                .trim_start_matches(r"\\?\")
-                .replace('/', "\\")
-                .trim_end_matches('\\')
-                .to_lowercase())
-        }
-        let first = resolved(&self.install_dir())?;
-        let second_dir = self.engine_install_dir(crate::contracts::EngineKind::Zapret2);
-        let second = resolved(&second_dir)?;
-        anyhow::ensure!(first != second && !first.starts_with(&format!("{second}\\")) && !second.starts_with(&format!("{first}\\")),
-            "zapret1 and zapret2 installation directories must be separate and must not contain one another");
-        let work = resolved(&crate::zapret::zapret2::installer::work_dir_for_install(
-            &second_dir,
-        )?)?;
-        anyhow::ensure!(first != work && !first.starts_with(&format!("{work}\\")) && !work.starts_with(&format!("{first}\\")),
-            "zapret1 installation and zapret2 work directories must be separate and must not contain one another");
-        Ok(())
-    }
-
-    pub fn engine_install_dir(&self, engine: crate::contracts::EngineKind) -> PathBuf {
-        match engine {
-            crate::contracts::EngineKind::Zapret1 => self.install_dir(),
-            crate::contracts::EngineKind::Zapret2 => self
-                .zapret2_install_dir_override
-                .clone()
-                .or_else(|| crate::app_dirs::root().map(|root| root.join("zapret2")))
-                .unwrap_or_default(),
-        }
-    }
-
     /// The effective zapret install dir: the explicit `install_dir_override` if
     /// set, else the per-user default ([`default_install_dir`]). Falls back to an
     /// empty path only if the OS user directories can't be resolved. Single
@@ -235,7 +162,33 @@ impl AppConfig {
 
         match std::fs::read_to_string(path) {
             Ok(content) => match toml::from_str::<Self>(&content) {
-                Ok(config) => config,
+                Ok(mut config) => {
+                    // The retired beta presets have no equivalent in the Flowseal catalog.
+                    let retired = |id: &str| id.starts_with("zapret2:");
+                    if config.last_strategy.as_deref().is_some_and(retired) {
+                        config.last_strategy = None;
+                    }
+                    if config.simple_last_good.as_deref().is_some_and(retired) {
+                        config.simple_last_good = None;
+                    }
+                    config.favorites.retain(|id| !retired(id));
+                    config
+                        .strategy_test_results
+                        .retain(|result| !retired(&result.id));
+                    #[cfg(windows)]
+                    if config
+                        .strategy_test_results
+                        .iter()
+                        .any(|result| result.windows_checks.is_none())
+                    {
+                        // The old result counts measured URLs rather than protocol checks.
+                        config
+                            .strategy_test_results
+                            .retain(|result| result.windows_checks.is_some());
+                        config.simple_last_good = None;
+                    }
+                    config
+                }
                 Err(e) => {
                     // TOML errors can print the offending source line, which
                     // may contain a Telegram proxy secret. Log its location only.

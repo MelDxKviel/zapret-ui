@@ -11,7 +11,7 @@ shared. Only core formats, core lifecycle and OS integration differ:
 
 | Target | Core | Execution | Release artifacts |
 | --- | --- | --- | --- |
-| Windows 10/11 x64 | [`Flowseal/zapret-discord-youtube`](https://github.com/Flowseal/zapret-discord-youtube), `.bat` strategies + `winws.exe` | Child process or Windows SCM service | `zapret-ui.exe` |
+| Windows 10/11 x64 | [`Flowseal/zapret-discord-youtube`](https://github.com/Flowseal/zapret-discord-youtube), `.bat` strategies + `winws2.exe` | Child process or Windows SCM service | `zapret-ui.exe` |
 | macOS 14+ Apple Silicon | [`Flowseal/zapret-mac-discord-youtube`](https://github.com/Flowseal/zapret-mac-discord-youtube), TSV strategies + `utunws` | System launchd service | `zapret-ui-macos-arm64.zip` and `.dmg` |
 
 Each release contains both targets at the same version, plus a `.sha256` for
@@ -156,7 +156,7 @@ is `thread_local!` on the Slint UI thread.
 patches `service_installed` / `installed`, stores it in `AppState`, and
 broadcasts `UiEvent::Status`. A 10-second safety-net timer also fires
 `RefreshStatus`. On Windows, `detect_running` prefers our spawned child handle,
-then a running Windows service, then an owned `winws.exe`. On macOS, it resolves
+then a running Windows service, then an owned core process. On macOS, it resolves
 the owned launchd service and validates its `utunws` child. Locally spawned
 uptime uses a monotonic clock; service/fallback uptime comes from the OS so it
 survives app restarts.
@@ -170,11 +170,12 @@ successful core install (or a check that finds no newer version) emit
 ### Core adapters and shared services
 
 - **`batparse.rs`** (Windows) — parses a `.bat` preset: extract the `^`-continued
-  `winws.exe` line, quote-aware tokenize, substitute `%BIN%` / `%LISTS%` /
-  `%~dp0` / `%GameFilter*%`. Game-filter values come from
-  `read_game_filter(install_dir)` (`utils\game_filter.enabled`).
-  `ensure_user_lists` recreates `lists\*-user.txt` that `winws.exe` refuses
-  to start without.
+  core launch command, handle quoted values and blank continuation lines, and
+  resolve the installed bundle's Lua and list paths. Read GameFilter ranges and
+  YouTube WS mode from `utils\*.enabled`. Expand YouTube WS declarations from
+  the bundled `service.bat` without executing it. `ensure_user_lists` recreates
+  missing `lists\*-user.txt`. Older Flowseal installations use `winws.exe`
+  until the user updates the core.
 - **`maintenance.rs`** — shared maintenance interface with platform-specific
   operations. Windows ports `service.bat` SETTINGS/UPDATES: game
   filter, IPSet filter, Update IPSet List, Update Hosts File. The Windows hosts
@@ -187,10 +188,10 @@ successful core install (or a check that finds no newer version) emit
   runtime from installed `.bat` presets / `strategies.tsv`. Empty catalog if
   nothing is installed. Never hardcode a cross-platform strategy list.
 - **`github.rs`** — never call `api.github.com` (DPI-blocked on the ISPs this
-  tool targets). Windows core version comes from
-  `raw.githubusercontent.com/.../version.txt`, archive from `codeload.github.com`.
-  Mac core releases use `releases.atom` + the upstream universal ZIP asset.
-  Cached release on failure.
+  tool targets). Both platforms use `releases.atom` and official Flowseal
+  release ZIPs. Windows selects stable releases from 2.0 onward and verifies
+  the ZIP against the digest published on GitHub. Use cached metadata on
+  lookup failure.
 - **`installer.rs`** — shared download/extraction and rollback lifecycle;
   platform-specific validation/promote steps normalize each core distribution.
   Atomically swap into place (old dir → `zapret.old.<ts>` + rollback).
@@ -201,18 +202,21 @@ successful core install (or a check that finds no newer version) emit
 - **`tcp.rs`** — idempotent TCP-timestamps preflight (`netsh`, resolved via
   `GetSystemDirectoryW` so PATH cannot hijack an elevated process). Cached
   for the process lifetime.
-- **`process.rs`** (`ProcessRunner`) — TCP preflight, then spawn `winws.exe`
+- **`process.rs`** (`ProcessRunner`) — TCP preflight, then spawn the installed core
   with `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`, cwd `bin\`, stdout/stderr
   through `tracing` (target `winws`, stderr at WARN). Stop: `CTRL_BREAK_EVENT`
   then kill. Tests must call `.with_tcp_preflight(false)` — `netsh set global`
   needs admin and debug builds are unelevated. Do not hard-fail process-mode
   start if the SET fails; query first and warn (upstream `service.bat`
   `:tcp_enable` never aborts the launch).
-- **`tester.rs`** (`ConnectivityTester`) — port of `utils/test zapret.ps1`.
-  Reuses the shared `Runner`, waits `INIT_WAIT`, probes HTTPS targets
-  (`utils/targets.txt`, skip `PING:`; Discord/YouTube/Google/Cloudflare
-  fallback). Score = reachable count, tie-break latency. Auto-selects the
-  winner. Cancellable `AtomicBool`. Page: `ui/pages/tester.slint`.
+- **`tester.rs`** (`ConnectivityTester`) — reuses the shared Runner, waits for
+  the core to settle, and streams strategy results on `ui/pages/tester.slint`.
+  Windows `windows_probe.rs` follows Flowseal's standard tester using the
+  System32 curl and ping commands. Run direct HEAD checks with the default
+  TLS negotiation (HTTP/1.1), TLS 1.2 and TLS 1.3, plus ICMP for URLs and
+  `PING:` targets. Count HTTP/TLS successes, then successful pings and
+  latency. Report unsupported checks separately. The Windows baseline is
+  diagnostic. macOS keeps its existing reachability probes.
 - **`service.rs`** (`WindowsServiceCtl`) — SCM via `windows-service`, name
   `"zapret"`. Install stages into `%ProgramData%\zapret-ui\zapret`, locks
   ACLs, re-resolves the strategy against that copy. Deletes a pre-existing
@@ -322,9 +326,9 @@ full-window redraw every frame for the whole bypass session.
 - Preserve the user's chosen information density and available controls. Do not
   replace the full dashboard with a simplified view or hide existing service,
   strategy, version and tuning information unless the user asks for it. Keep
-  the full dashboard and its automatic strategy selection action. Core selection
-  and installation errors belong inside Home/Settings; do not add global control/error strips above unrelated
-  pages. Verify Strategies, Tester, Logs and Settings as well as Home after
+  the full dashboard and its automatic strategy selection action. Keep core
+  installation errors inside Home/Settings; do not add global control/error
+  strips above unrelated pages. Verify Strategies, Tester, Logs and Settings as well as Home after
   changing the shared window layout.
 - Reuse `Icon` and `Spinner`; keep their wrapper width bound to `size`, with
   `horizontal-stretch: 0`. The inner Image must have explicit width and height.

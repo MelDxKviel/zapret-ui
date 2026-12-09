@@ -57,7 +57,7 @@ impl ZapretMaintenance {
     }
     #[cfg(not(target_os = "macos"))]
     fn game_flag_path(&self) -> PathBuf {
-        self.install_dir.join("utils").join("game_filter.enabled")
+        self.install_dir.join(batparse::GAME_FILTER_FILE)
     }
 
     /// Classify `ipset-all.txt` the way `service.bat:ipset_switch_status` does.
@@ -106,6 +106,10 @@ impl Maintenance for ZapretMaintenance {
             .map(|d| (d.as_secs() / 86_400) as u32);
         MaintenanceStatus {
             game_filter,
+            #[cfg(not(target_os = "macos"))]
+            youtube_ws_mode: batparse::youtube_ws_mode(&self.install_dir),
+            #[cfg(target_os = "macos")]
+            youtube_ws_mode: None,
             ipset_mode,
             ipset_lines,
             ipset_age_days,
@@ -118,19 +122,34 @@ impl Maintenance for ZapretMaintenance {
         if let Some(parent) = flag.parent() {
             std::fs::create_dir_all(parent).context("creating utils dir")?;
         }
-        match mode {
-            // No flag file == disabled (matches service.bat).
-            GameFilterMode::Disabled => match std::fs::remove_file(&flag) {
+        let mut filter = batparse::GameFilter::read(&self.install_dir);
+        filter.set_mode(mode);
+        if batparse::executable_name(&self.install_dir) == Some(batparse::WINWS2) {
+            std::fs::write(&flag, filter.encode()).context("writing game_filter.enabled")?;
+        } else if mode == GameFilterMode::Disabled {
+            match std::fs::remove_file(&flag) {
                 Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).context("removing game_filter.enabled"),
-            },
-            other => {
-                std::fs::write(&flag, format!("{}\n", other.slug()))
-                    .context("writing game_filter.enabled")?;
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("removing game_filter.enabled"),
             }
+        } else {
+            std::fs::write(&flag, format!("{}\n", mode.slug()))
+                .context("writing game_filter.enabled")?;
         }
         tracing::info!("Game filter set to {:?}", mode);
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    async fn set_youtube_ws(&self, mode: &str) -> Result<()> {
+        anyhow::ensure!(
+            batparse::executable_name(&self.install_dir) == Some(batparse::WINWS2)
+                && batparse::valid_youtube_ws_mode(mode),
+            "YouTube WS mode {mode:?} is unavailable for this core"
+        );
+        let flag = self.install_dir.join(batparse::YOUTUBE_WS_FILE);
+        std::fs::create_dir_all(self.install_dir.join("utils")).context("creating utils dir")?;
+        std::fs::write(flag, format!("mode={mode}\n")).context("writing youtube_ws.enabled")?;
         Ok(())
     }
 

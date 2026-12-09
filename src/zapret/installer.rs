@@ -16,13 +16,6 @@ const MAX_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Hard ceiling on the number of entries in the archive.
 const MAX_ARCHIVE_ENTRIES: usize = 20_000;
 
-/// Optional pinned SHA-256 of the upstream archive. When `Some`, the download is
-/// rejected unless its digest matches — turning the otherwise trust-on-transport
-/// download into an integrity-checked one. Left `None` by default because the
-/// upstream project publishes no checksum; `github.rs` still resolves `main` to
-/// an immutable commit SHA before building the codeload URL.
-const EXPECTED_ARCHIVE_SHA256: Option<&str> = None;
-
 pub struct ZapretInstaller {
     pub install_dir: PathBuf,
     pub github_client: GithubClient,
@@ -76,6 +69,12 @@ impl ZapretInstaller {
             ));
         }
 
+        #[cfg(not(target_os = "macos"))]
+        anyhow::ensure!(
+            asset.sha256.is_some(),
+            "Missing Flowseal Windows ZIP checksum"
+        );
+
         // 2. Downloading stage. Unknown release size must remain indeterminate,
         // rather than report a zero-byte download while the archive arrives.
         let asset_size = (asset.size > 0).then_some(asset.size);
@@ -98,16 +97,15 @@ impl ZapretInstaller {
         )
         .await?;
 
-        // Integrity: record the archive digest (auditable) and, when a hash is
-        // pinned, refuse to install anything that doesn't match it.
+        // Verify Windows release assets before extracting anything.
         tracing::info!("Downloaded archive SHA-256 = {digest}");
-        if let Some(expected) = EXPECTED_ARCHIVE_SHA256 {
+        if let Some(expected) = &asset.sha256 {
             if !expected.eq_ignore_ascii_case(&digest) {
                 return Err(anyhow::anyhow!(
-                    "Integrity check failed: archive SHA-256 {digest} does not match the pinned {expected}"
+                    "Integrity check failed: archive SHA-256 {digest} does not match the published {expected}"
                 ));
             }
-            tracing::info!("Archive SHA-256 matches the pinned value");
+            tracing::info!("Archive SHA-256 matches the published value");
         }
 
         // 3. Extracting stage
@@ -260,11 +258,20 @@ impl ZapretInstaller {
         // Verify the freshly-extracted tree *before* we touch the live install,
         // so a bad/incomplete archive can never leave the user without a working
         // installation (the previous version stays in place on failure).
+        #[cfg(not(target_os = "macos"))]
+        anyhow::ensure!(
+            paths::valid_flowseal_bundle(temp_extract_dir),
+            "Flowseal ZIP is incomplete"
+        );
+
         if !paths::is_valid_install_dir(temp_extract_dir) {
             return Err(anyhow::anyhow!(
                 "Verification failed: extracted files are missing or incomplete"
             ));
         }
+
+        #[cfg(not(target_os = "macos"))]
+        verify_windows_presets(temp_extract_dir)?;
 
         // Move to destination atomically
         if self.install_dir.exists() {
@@ -322,6 +329,26 @@ impl ZapretInstaller {
         on_progress(InstallStage::Done, 1, Some(1));
         Ok(())
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn verify_windows_presets(dir: &Path) -> Result<()> {
+    use crate::ports::StrategyCatalog;
+    let catalog = crate::zapret::catalog::LocalStrategyCatalog::new(dir.to_path_buf());
+    let strategy = catalog
+        .by_id("general")
+        .context("Flowseal ZIP is missing a usable general.bat preset")?;
+    let bin = dir.join("bin");
+    for file in strategy.requires_lists.iter().map(PathBuf::from).chain(
+        strategy
+            .winws_args
+            .iter()
+            .filter_map(|arg| arg.strip_prefix("--lua-init=@"))
+            .map(|file| bin.join(file)),
+    ) {
+        anyhow::ensure!(file.is_file(), "Flowseal ZIP is missing {}", file.display());
+    }
+    Ok(())
 }
 
 /// Keep user data and custom presets while accepting updated upstream defaults.
@@ -504,6 +531,22 @@ fn preserve_user_state(current: &Path, staged: &Path) -> Result<()> {
             } else {
                 copy_regular_file(&entry.path(), &target)?;
             }
+        }
+    }
+
+    for setting in [
+        crate::zapret::batparse::YOUTUBE_WS_FILE,
+        "bin/ACTIVE_DISCORD_UDP.bin",
+        "bin/ACTIVE_GAME_UDP.bin",
+    ] {
+        let source = current.join(setting);
+        if source.exists() {
+            let parent = source.parent().context("Invalid core setting path")?;
+            anyhow::ensure!(
+                !linked(&std::fs::symlink_metadata(parent)?),
+                "Core settings must not contain links or junctions"
+            );
+            copy_regular_file(&source, &staged.join(setting))?;
         }
     }
 

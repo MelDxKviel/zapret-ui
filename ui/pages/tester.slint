@@ -67,7 +67,7 @@ component ResultRow inherits Rectangle {
                 Text {
                     horizontal-stretch: 0;
                     min-width: 40px;
-                    text: (I18n.macos ? "" : root.item.engine + " · ") + root.item.pretty;
+                    text: root.item.pretty;
                     font-family: ThemePalette.font-mono;
                     font-size: ThemePalette.fs-13;
                     font-weight: 600;
@@ -136,16 +136,20 @@ component ResultRow inherits Rectangle {
                 }
             }
             Text {
-                text: "\{root.item.ok}/\{root.item.total}" + I18n.t(I18n.lang, "tester.reachable")
-                    + (root.item.latency > 0 ? " · \{root.item.latency}" + I18n.t(I18n.lang, "tester.ms_avg") : "");
+                text: root.item.start_failed ? I18n.t(I18n.lang, "tester.start_failed")
+                    : (!I18n.macos && root.item.total == 0 ? I18n.t(I18n.lang, "tester.no_http_checks")
+                        : "\{root.item.ok}/\{root.item.total}"
+                            + I18n.t(I18n.lang, I18n.macos ? "tester.reachable" : "tester.http_checks")
+                            + (root.item.latency > 0 ? " · \{root.item.latency}" + I18n.t(I18n.lang, "tester.ms_avg") : ""));
                 font-family: ThemePalette.font-mono;
                 font-size: ThemePalette.fs-11;
                 color: root.item.ok == 0 ? ThemePalette.danger-text : ThemePalette.text-2;
                 min-width: 0px;
                 overflow: elide;
             }
-            if !I18n.macos : Text {
-                text: I18n.t(I18n.lang, "engine.baseline") + "\{root.item.baseline}/\{root.item.total} · +\{root.item.improved} / −\{root.item.regressed}";
+            if !I18n.macos && !root.item.start_failed : Text {
+                text: "Ping \{root.item.ping_ok}/\{root.item.ping_total}"
+                    + (root.item.unsupported > 0 ? I18n.t(I18n.lang, "tester.unsupported") + root.item.unsupported : "");
                 font-family: ThemePalette.font-mono;
                 font-size: ThemePalette.fs-10;
                 color: ThemePalette.text-3;

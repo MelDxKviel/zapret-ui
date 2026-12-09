@@ -1,6 +1,6 @@
 //! Offline orchestration regressions for selection and the cancellation boundary.
 use super::*;
-use crate::contracts::{Category, EngineKind, RuntimeStatus, Strategy};
+use crate::contracts::{Category, RuntimeStatus, Strategy};
 use std::sync::atomic::AtomicUsize;
 use tokio::sync::Notify;
 
@@ -14,7 +14,7 @@ fn scan_display_survives_status_errors_and_partial_results_until_explicit_comple
     display.apply(&UiEvent::AutoEngageProgress {
         index: 2,
         total: 4,
-        strategy: "zapret2:multisplit".into(),
+        strategy: "multisplit".into(),
     });
     let active = display.clone();
     for event in [
@@ -73,18 +73,6 @@ fn duplicate_core_requests_are_coalesced_and_stop_cancels_either_scan() {
     ));
 }
 
-#[test]
-fn mode_changes_and_beta_disable_require_cancel_and_join_before_switching() {
-    assert!(requires_scan_handoff(&BackendCmd::SetEngineMode(
-        EngineMode::Zapret2
-    )));
-    assert!(requires_scan_handoff(&BackendCmd::SetEngineMode(
-        EngineMode::Zapret1
-    )));
-    assert!(requires_scan_handoff(&BackendCmd::SetZapret2Enabled(false)));
-    assert!(!requires_scan_handoff(&BackendCmd::SetZapret2Enabled(true)));
-}
-
 struct CancelOnlyTester(AtomicUsize);
 
 #[async_trait::async_trait]
@@ -113,7 +101,7 @@ impl StrategyTester for CancelOnlyTester {
 }
 
 #[tokio::test]
-async fn switching_mode_waits_for_the_actual_scan_task_to_finish_cleanup() {
+async fn scan_cancellation_waits_for_the_actual_scan_task_to_finish_cleanup() {
     let observed = Arc::new(CancelOnlyTester(AtomicUsize::new(0)));
     let tester: Arc<dyn StrategyTester> = observed.clone();
     let auto_cancelled = AtomicBool::new(false);
@@ -157,60 +145,6 @@ async fn switching_mode_waits_for_the_actual_scan_task_to_finish_cleanup() {
         .unwrap();
     assert!(mode_changed.load(Ordering::SeqCst));
     assert!(task.is_none());
-}
-
-#[test]
-fn selecting_zapret2_opts_in_and_failed_persistence_preserves_preferences() {
-    let mut config = AppConfig {
-        engine_mode: EngineMode::Auto,
-        last_strategy: Some("zapret2:remembered".into()),
-        ..Default::default()
-    };
-    assert_eq!(
-        proposed_engine_preferences(&config, &BackendCmd::SetEngineMode(EngineMode::Zapret2)),
-        Some((EngineMode::Zapret2, true))
-    );
-    assert_eq!(
-        proposed_engine_preferences(&config, &BackendCmd::SetZapret2Enabled(true)),
-        Some((EngineMode::Zapret1, true))
-    );
-    let original = config.clone();
-    assert!(
-        save_engine_preferences(&mut config, EngineMode::Zapret2, true, |_| anyhow::bail!(
-            "disk full"
-        ))
-        .is_err()
-    );
-    assert_eq!(config, original);
-    save_engine_preferences(&mut config, EngineMode::Zapret2, true, |_| Ok(())).unwrap();
-    assert!(config.zapret2_enabled);
-    assert_eq!(config.effective_engine_mode(), EngineMode::Zapret2);
-    assert_eq!(config.last_strategy, original.last_strategy);
-    assert_eq!(
-        proposed_engine_preferences(&config, &BackendCmd::SetEngineMode(EngineMode::Zapret2)),
-        Some((EngineMode::Zapret2, true))
-    );
-    assert_eq!(
-        proposed_engine_preferences(&config, &BackendCmd::SetZapret2Enabled(false)),
-        Some((EngineMode::Zapret1, false))
-    );
-}
-
-#[test]
-fn legacy_auto_commands_resolve_to_zapret1_without_cross_engine_scanning() {
-    for zapret2_enabled in [false, true] {
-        let mut config = AppConfig {
-            engine_mode: EngineMode::Zapret2,
-            zapret2_enabled,
-            ..Default::default()
-        };
-        let (mode, enabled) =
-            proposed_engine_preferences(&config, &BackendCmd::SetEngineMode(EngineMode::Auto))
-                .unwrap();
-        assert_eq!(mode, EngineMode::Zapret1);
-        save_engine_preferences(&mut config, mode, enabled, |_| Ok(())).unwrap();
-        assert_eq!(config.effective_engine_mode(), EngineMode::Zapret1);
-    }
 }
 
 #[derive(Default)]
@@ -344,15 +278,11 @@ async fn queued_cancel_still_stops_a_finished_scan_before_any_new_lifecycle_comm
 }
 
 #[tokio::test]
-async fn old_queued_cancel_cannot_stop_a_new_manual_start_or_engine_mode() {
+async fn old_queued_cancel_cannot_stop_a_new_manual_start_or_update() {
     let barrier = Arc::new(StopBarrier::default());
     let runner: Arc<dyn Runner> = barrier.clone();
     let tester: Arc<dyn StrategyTester> = Arc::new(CancelOnlyTester(AtomicUsize::new(0)));
-    for command in [
-        BackendCmd::Start("manual".into()),
-        BackendCmd::SetEngineMode(EngineMode::Zapret2),
-        BackendCmd::SetZapret2Enabled(false),
-    ] {
+    for command in [BackendCmd::Start("manual".into())] {
         let mut task = completed_scan_task().await;
         retire_finished_scan(&mut task, &command);
         assert!(!cancel_scan_and_stop(
@@ -388,9 +318,8 @@ async fn failed_cancel_cleanup_is_reported_and_releases_scan_busy_state() {
     assert!(!running.load(Ordering::SeqCst));
 }
 
-fn strategy(id: &str, engine: EngineKind) -> Strategy {
+fn strategy(id: &str) -> Strategy {
     Strategy {
-        engine,
         id: id.into(),
         display_name: id.into(),
         category: Category::Mixed,
@@ -423,18 +352,18 @@ impl StrategyCatalog for Catalog {
 #[test]
 fn candidate_order_keeps_last_good_and_favorites_without_duplicates() {
     let catalog: Arc<dyn StrategyCatalog> = Arc::new(Catalog(vec![
-        strategy("ordinary", EngineKind::Zapret1),
-        strategy("zapret2:favorite", EngineKind::Zapret2),
-        strategy("zapret2:remembered", EngineKind::Zapret2),
+        strategy("ordinary"),
+        strategy("favorite"),
+        strategy("remembered"),
     ]));
     let candidates = ordered_candidates(
         &catalog,
-        Some("zapret2:remembered"),
+        Some("remembered"),
         &[
             "removed".into(),
-            "zapret2:favorite".into(),
-            "zapret2:remembered".into(),
-            "zapret2:favorite".into(),
+            "favorite".into(),
+            "remembered".into(),
+            "favorite".into(),
         ],
     );
     assert_eq!(
@@ -442,7 +371,7 @@ fn candidate_order_keeps_last_good_and_favorites_without_duplicates() {
             .iter()
             .map(|strategy| strategy.id.as_str())
             .collect::<Vec<_>>(),
-        ["zapret2:remembered", "zapret2:favorite", "ordinary"]
+        ["remembered", "favorite", "ordinary"]
     );
 }
 
@@ -506,10 +435,7 @@ mod windows {
     }
 
     fn catalog() -> Arc<dyn StrategyCatalog> {
-        Arc::new(Catalog(vec![
-            strategy("broken", EngineKind::Zapret1),
-            strategy("zapret2:healthy", EngineKind::Zapret2),
-        ]))
+        Arc::new(Catalog(vec![strategy("broken"), strategy("healthy")]))
     }
 
     fn reported_errors(received: &mut broadcast::Receiver<UiEvent>) -> Vec<String> {
@@ -529,18 +455,15 @@ mod windows {
         let selected = start_test_winner(
             &runner,
             &catalog(),
-            &[result("broken"), result("zapret2:healthy")],
+            &[result("broken"), result("healthy")],
             &AtomicBool::new(false),
             &events,
         )
         .await;
-        assert_eq!(selected, "zapret2:healthy");
+        assert_eq!(selected, "healthy");
         let state = observed.0.lock().unwrap();
-        assert_eq!(state.active.as_deref(), Some("zapret2:healthy"));
-        assert_eq!(
-            state.operations,
-            ["start:broken", "stop", "start:zapret2:healthy"]
-        );
+        assert_eq!(state.active.as_deref(), Some("healthy"));
+        assert_eq!(state.operations, ["start:broken", "stop", "start:healthy"]);
         assert!(
             reported_errors(&mut received).is_empty(),
             "a failed candidate is not a failed scan"
@@ -555,7 +478,7 @@ mod windows {
         let selected = start_test_winner(
             &runner,
             &catalog(),
-            &[result("zapret2:healthy")],
+            &[result("healthy")],
             &AtomicBool::new(true),
             &events,
         )
@@ -573,7 +496,7 @@ mod windows {
         let selected = start_test_winner(
             &runner,
             &catalog(),
-            &[result("broken"), result("zapret2:healthy")],
+            &[result("broken"), result("healthy")],
             &AtomicBool::new(false),
             &events,
         )
@@ -612,20 +535,16 @@ mod windows {
         let runner: Arc<dyn Runner> = observed.clone();
         let (events, _) = broadcast::channel(16);
         let mut ineffective = result("broken");
-        ineffective.baseline_ok = 2;
-        ineffective.improved = 0;
+        ineffective.ok = 0;
         let selected = start_test_winner(
             &runner,
             &catalog(),
-            &[result("removed"), ineffective, result("zapret2:healthy")],
+            &[result("removed"), ineffective, result("healthy")],
             &AtomicBool::new(false),
             &events,
         )
         .await;
-        assert_eq!(selected, "zapret2:healthy");
-        assert_eq!(
-            observed.0.lock().unwrap().operations,
-            ["start:zapret2:healthy"]
-        );
+        assert_eq!(selected, "healthy");
+        assert_eq!(observed.0.lock().unwrap().operations, ["start:healthy"]);
     }
 }

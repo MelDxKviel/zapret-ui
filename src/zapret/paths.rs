@@ -7,36 +7,30 @@ use std::path::{Path, PathBuf};
 /// The elevated installer copies the install here and locks it down (see
 /// `service.rs::prepare_protected_dir`) before registering the service.
 pub fn service_install_dir() -> PathBuf {
-    service_install_dir_for_engine(crate::contracts::EngineKind::Zapret1)
+    program_data_root().join("zapret")
 }
 
-/// Each engine keeps its own protected files, while sharing one SCM service slot.
-pub fn service_install_dir_for_engine(engine: crate::contracts::EngineKind) -> PathBuf {
-    let program_data = std::env::var_os("ProgramData")
+#[cfg(windows)]
+pub(crate) fn legacy_beta_service_dir() -> PathBuf {
+    program_data_root().join("zapret2")
+}
+
+fn program_data_root() -> PathBuf {
+    std::env::var_os("ProgramData")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    program_data.join("zapret-ui").join(match engine {
-        crate::contracts::EngineKind::Zapret1 => "zapret",
-        crate::contracts::EngineKind::Zapret2 => "zapret2",
-    })
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("zapret-ui")
 }
 
 #[cfg(windows)]
-pub fn engine_executable_name(engine: crate::contracts::EngineKind) -> &'static str {
-    match engine {
-        crate::contracts::EngineKind::Zapret1 => "winws.exe",
-        crate::contracts::EngineKind::Zapret2 => "winws2.exe",
-    }
-}
-
-#[cfg(windows)]
-pub fn engine_executable(install_dir: &Path, engine: crate::contracts::EngineKind) -> PathBuf {
-    let name = engine_executable_name(engine);
-    let bin = install_dir.join("bin").join(name);
-    if bin.is_file() || engine == crate::contracts::EngineKind::Zapret2 {
+pub fn core_executable(dir: &Path) -> PathBuf {
+    use crate::zapret::batparse::{executable_name, WINWS2};
+    let name = executable_name(dir).unwrap_or(WINWS2);
+    let bin = dir.join("bin").join(name);
+    if name == WINWS2 || bin.is_file() {
         bin
     } else {
-        install_dir.join(name)
+        dir.join(name)
     }
 }
 
@@ -44,14 +38,11 @@ pub fn engine_executable(install_dir: &Path, engine: crate::contracts::EngineKin
 /// locks this directory down to Administrators/System write + Users read before
 /// writing a result, so same-user processes cannot race a forged outcome in temp.
 pub fn elevation_result_dir() -> PathBuf {
-    let program_data = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    program_data.join("zapret-ui").join("elev-results")
+    program_data_root().join("elev-results")
 }
 
 /// Helper to check if a directory has a valid installation.
-/// We check if `winws.exe` exists in `bin/winws.exe` or `winws.exe`.
+/// A pre-2.0 Flowseal install remains usable until its next core update.
 pub fn is_valid_install_dir(path: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -59,8 +50,35 @@ pub fn is_valid_install_dir(path: &Path) -> bool {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        path.join("bin").join("winws.exe").is_file() || path.join("winws.exe").is_file()
+        use crate::zapret::batparse::{executable_name, WINWS, WINWS2};
+        match executable_name(path) {
+            Some(WINWS) => true,
+            Some(WINWS2) => valid_flowseal_bundle(path),
+            _ => false,
+        }
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn valid_flowseal_bundle(path: &Path) -> bool {
+    [
+        "bin/winws2.exe",
+        "bin/WinDivert.dll",
+        "bin/WinDivert64.sys",
+        "bin/cygwin1.dll",
+        "lua/blobs.lua",
+        "lua/zapret-lib.lua",
+        "lua/zapret-antidpi.lua",
+        "lua/wssize-compensate.lua",
+        "lua/wssize-retry.lua",
+        "bin/ACTIVE_DISCORD_UDP.bin",
+        "bin/ACTIVE_GAME_UDP.bin",
+        "service.bat",
+    ]
+    .iter()
+    .all(|file| {
+        std::fs::metadata(path.join(file)).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    })
 }
 
 pub fn lists_dir(install_dir: &Path) -> PathBuf {

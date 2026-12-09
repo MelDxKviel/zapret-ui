@@ -57,13 +57,18 @@ async fn run_elevated_task(
     use ports::{Maintenance, ServiceCtl};
 
     match task {
-        "service-install" => {
+        "service-install" | "service-reinstall-stopped" => {
             let strat_id = strategy_id
                 .ok_or_else(|| anyhow::anyhow!("Strategy ID required for installation"))?;
             // Stage into the protected machine-wide directory, lock its ACLs and
             // run the service from THERE — never from the user-writable %APPDATA%
             // dir (privilege-escalation fix). Shared with the in-app elevated path.
-            zapret::service::install_service_protected(&install_dir, &strat_id).await?;
+            zapret::service::install_service_protected(
+                &install_dir,
+                &strat_id,
+                task == "service-install",
+            )
+            .await?;
         }
         "service-remove" => {
             let service_ctl = zapret::service::WindowsServiceCtl::new(install_dir);
@@ -258,10 +263,6 @@ async fn main() -> anyhow::Result<()> {
 
     // Load config and state
     let config = config::AppConfig::load();
-    #[cfg(windows)]
-    if config.zapret2_enabled {
-        config.validate_engine_directories()?;
-    }
     let state = state::AppState::default();
 
     let install_dir = config.install_dir();
@@ -279,10 +280,7 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     let runner = Arc::new(zapret::process::ProcessRunner::new(install_dir.clone()));
     #[cfg(windows)]
-    let runtime = zapret::engines::EngineRuntime::new(
-        install_dir.clone(),
-        config.engine_install_dir(zapret_ui::contracts::EngineKind::Zapret2),
-    );
+    let runtime = zapret::engines::EngineRuntime::new(install_dir.clone());
     #[cfg(windows)]
     let (runner, service_ctl) = (runtime.runner, runtime.service);
     #[cfg(target_os = "macos")]
@@ -290,25 +288,6 @@ async fn main() -> anyhow::Result<()> {
     let catalog: Arc<dyn zapret_ui::ports::StrategyCatalog> = Arc::new(
         zapret::catalog::LocalStrategyCatalog::new(install_dir.clone()),
     );
-    #[cfg(windows)]
-    let installer: Arc<dyn zapret_ui::ports::Installer> =
-        Arc::new(zapret::selection::EngineInstaller::new(
-            installer,
-            Arc::new(zapret::zapret2::Zapret2Installer::new(
-                config.engine_install_dir(zapret_ui::contracts::EngineKind::Zapret2),
-                client.clone(),
-            )),
-            config.effective_engine_mode(),
-        ));
-    #[cfg(windows)]
-    let catalog: Arc<dyn zapret_ui::ports::StrategyCatalog> =
-        Arc::new(zapret::selection::EngineCatalog::new(
-            catalog,
-            Arc::new(zapret::zapret2::Zapret2Catalog::new(
-                config.engine_install_dir(zapret_ui::contracts::EngineKind::Zapret2),
-            )),
-            config.effective_engine_mode(),
-        ));
     let tester = Arc::new(zapret::tester::ConnectivityTester::new(
         runner.clone(),
         install_dir.clone(),

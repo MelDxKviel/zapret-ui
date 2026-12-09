@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::contracts::{
-    split_alt, AutoEngageOutcome, BackendCmd, EngineKind, EngineMode, GameFilterMode, InstallStage,
-    IpsetMode, RunningMode, ScanKind, UiEvent,
+    split_alt, AutoEngageOutcome, BackendCmd, GameFilterMode, InstallStage, IpsetMode, RunningMode,
+    ScanKind, UiEvent,
 };
 use crate::ports::{
     Installer, Maintenance, Runner, SelfUpdater, ServiceCtl, StrategyCatalog, StrategyTester,
@@ -89,13 +89,6 @@ impl ScanPresentation {
 
 fn set_scan_candidate(ui: &MainWindow, catalog: &Arc<dyn StrategyCatalog>, id: &str) {
     let candidate = catalog.by_id(id);
-    ui.set_scan_engine(
-        candidate
-            .as_ref()
-            .map(|s| s.engine.slug())
-            .unwrap_or_default()
-            .into(),
-    );
     ui.set_scan_strategy(candidate.map(|s| s.display_name).unwrap_or_default().into());
 }
 
@@ -218,7 +211,6 @@ fn conflicts_with_running_test(cmd: &BackendCmd) -> bool {
         cmd,
         BackendCmd::Install
             | BackendCmd::InstallAndEngage
-            | BackendCmd::SetEngineMode(_)
             | BackendCmd::SelfUpdate
             | BackendCmd::Update
             | BackendCmd::Start(_)
@@ -247,13 +239,6 @@ fn command_during_scan(cmd: BackendCmd, active: bool) -> Option<BackendCmd> {
     }
 }
 
-fn requires_scan_handoff(cmd: &BackendCmd) -> bool {
-    matches!(
-        cmd,
-        BackendCmd::SetEngineMode(_) | BackendCmd::SetZapret2Enabled(false)
-    )
-}
-
 async fn cancel_scan_before_handoff(
     task: &mut Option<tokio::task::JoinHandle<()>>,
     tester: &Arc<dyn StrategyTester>,
@@ -276,8 +261,7 @@ async fn cancel_scan_before_handoff(
 /// but never let that old cancel stop a later manual start or mode transition.
 fn retire_finished_scan(task: &mut Option<tokio::task::JoinHandle<()>>, cmd: &BackendCmd) {
     if task.as_ref().is_some_and(|task| task.is_finished())
-        && (conflicts_with_running_test(cmd)
-            || matches!(cmd, BackendCmd::SetZapret2Enabled(_) | BackendCmd::Quit))
+        && (conflicts_with_running_test(cmd) || matches!(cmd, BackendCmd::Quit))
     {
         task.take();
     }
@@ -299,33 +283,6 @@ async fn cancel_scan_and_stop(
     // or refreshing status. Joining alone cannot undo that completed start.
     runner.stop().await?;
     Ok(true)
-}
-
-fn proposed_engine_preferences(config: &AppConfig, cmd: &BackendCmd) -> Option<(EngineMode, bool)> {
-    match cmd {
-        BackendCmd::SetEngineMode(EngineMode::Zapret2) => Some((EngineMode::Zapret2, true)),
-        // Auto remains readable in older configs, but is no longer a GUI mode.
-        BackendCmd::SetEngineMode(EngineMode::Zapret1 | EngineMode::Auto) => {
-            Some((EngineMode::Zapret1, config.zapret2_enabled))
-        }
-        BackendCmd::SetZapret2Enabled(true) => Some((config.effective_engine_mode(), true)),
-        BackendCmd::SetZapret2Enabled(false) => Some((EngineMode::Zapret1, false)),
-        _ => None,
-    }
-}
-
-fn save_engine_preferences(
-    config: &mut AppConfig,
-    mode: EngineMode,
-    enabled: bool,
-    save: impl FnOnce(&AppConfig) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    let mut updated = config.clone();
-    updated.engine_mode = mode;
-    updated.zapret2_enabled = enabled;
-    save(&updated)?;
-    *config = updated;
-    Ok(())
 }
 
 async fn complete_scan_results(
@@ -443,6 +400,25 @@ fn ordered_candidates(
     out
 }
 
+#[cfg(windows)]
+async fn service_replacement(
+    catalog: &Arc<dyn StrategyCatalog>,
+    service: &Arc<dyn ServiceCtl>,
+    config: &Arc<RwLock<AppConfig>>,
+) -> Option<crate::contracts::Strategy> {
+    if let Some(strategy) = service
+        .registered_strategy()
+        .await
+        .and_then(|id| catalog.by_id(&id))
+    {
+        return Some(strategy);
+    }
+    let cfg = config.read().await;
+    ordered_candidates(catalog, cfg.last_strategy.as_deref(), &cfg.favorites)
+        .into_iter()
+        .next()
+}
+
 /// Relaunch elevated for a one-shot service task and wait for its result,
 /// surfacing the helper's actual error to the UI instead of silently relying on
 /// the next status poll. Passes the current install dir explicitly so the
@@ -454,11 +430,7 @@ async fn elevate_service_task(
     config: &Arc<RwLock<AppConfig>>,
     event_tx: &broadcast::Sender<UiEvent>,
 ) -> bool {
-    let install_dir = config.read().await.engine_install_dir(
-        strategy
-            .map(EngineKind::for_strategy_id)
-            .unwrap_or_default(),
-    );
+    let install_dir = current_install_dir(config).await;
     match relaunch_elevated(task, strategy, &install_dir) {
         Ok(handle) => match wait_for_elevated_result(handle).await {
             Ok(()) => true,
@@ -603,11 +575,6 @@ impl App {
         state: AppState,
         event_tx: broadcast::Sender<UiEvent>,
     ) -> Self {
-        #[cfg(windows)]
-        {
-            installer.set_engine_mode(config.effective_engine_mode());
-            catalog.set_engine_mode(config.effective_engine_mode());
-        }
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
 
         Self {
@@ -641,10 +608,7 @@ impl App {
         )?;
         let ui = MainWindow::new()?;
         SCAN_PRESENTATION.with(|state| *state.borrow_mut() = ScanPresentation::default());
-        ui.set_supports_engine_selection(cfg!(windows));
         if let Ok(config) = self.config.try_read() {
-            ui.set_zapret2_enabled(config.zapret2_enabled);
-            ui.set_engine_mode(config.effective_engine_mode().slug().into());
             TEST_RESULTS
                 .with(|results| *results.borrow_mut() = config.strategy_test_results.clone());
             rebuild_test_results(&ui);
@@ -729,25 +693,12 @@ impl App {
             ui.set_minimize_to_tray(c.minimize_to_tray);
             ui.set_autoengage(c.autoengage);
             ui.set_theme(c.theme.slug().into());
-            ui.set_install_dir(
-                c.engine_install_dir(
-                    if cfg!(windows) && c.effective_engine_mode() == EngineMode::Zapret2 {
-                        EngineKind::Zapret2
-                    } else {
-                        EngineKind::Zapret1
-                    },
-                )
-                .display()
-                .to_string()
-                .into(),
-            );
+            ui.set_install_dir(c.install_dir().display().to_string().into());
         }
 
         // Populate strategies list (favorites first).
         rebuild_strategies(&ui, &self.catalog);
 
-        // Resolve only within the selected mode; a saved legacy choice remains
-        // available when the user switches back to its engine.
         let available = self.catalog.all();
         if let Some(strategy) = available
             .iter()
@@ -829,18 +780,6 @@ impl App {
             let tx = tx.clone();
             tokio::spawn(async move {
                 let _ = tx.send(cmd).await;
-            });
-        }
-        {
-            let tx = self.cmd_tx.clone();
-            ui.on_set_engine_mode(move |mode| {
-                dispatch(&tx, BackendCmd::SetEngineMode(EngineMode::from_slug(&mode)))
-            });
-        }
-        {
-            let tx = self.cmd_tx.clone();
-            ui.on_set_zapret2_enabled(move |enabled| {
-                dispatch(&tx, BackendCmd::SetZapret2Enabled(enabled))
             });
         }
         {
@@ -1032,6 +971,12 @@ impl App {
             ui.on_set_game_filter(move |slug| {
                 let _ =
                     cmd_tx_c.try_send(BackendCmd::SetGameFilter(GameFilterMode::from_slug(&slug)));
+            });
+        }
+        {
+            let tx = self.cmd_tx.clone();
+            ui.on_set_youtube_ws(move |mode| {
+                dispatch(&tx, BackendCmd::SetYoutubeWs(mode.to_string()))
             });
         }
         {
@@ -1249,20 +1194,6 @@ impl App {
         // Listen to UiEvents and update Slint properties
         let ui_weak = ui.as_weak();
         let catalog = self.catalog.clone();
-        let directories = self
-            .config
-            .try_read()
-            .map(|c| {
-                [
-                    c.engine_install_dir(EngineKind::Zapret1)
-                        .display()
-                        .to_string(),
-                    c.engine_install_dir(EngineKind::Zapret2)
-                        .display()
-                        .to_string(),
-                ]
-            })
-            .unwrap_or_default();
         let mut event_rx = self.event_tx.subscribe();
         tokio::spawn(async move {
             loop {
@@ -1275,7 +1206,6 @@ impl App {
                 };
                 let ui_weak = ui_weak.clone();
                 let catalog = catalog.clone();
-                let directories = directories.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = ui_weak.upgrade() {
                         let scan_active = SCAN_PRESENTATION.with(|state| {
@@ -1293,7 +1223,6 @@ impl App {
                             UiEvent::ScanStarted { kind, total } => {
                                 ui.set_is_busy(true);
                                 ui.set_pending_op("".into());
-                                ui.set_scan_engine("".into());
                                 ui.set_scan_strategy("".into());
                                 ui.set_core_error("".into());
                                 ui.set_simple_failed(false);
@@ -1307,14 +1236,12 @@ impl App {
                                 }
                             }
                             UiEvent::ScanFinished => {
-                                ui.set_scan_engine("".into());
                                 ui.set_scan_strategy("".into());
                                 ui.set_test_running(false);
                                 ui.set_test_current_strategy("".into());
                                 ui.set_test_current_alt("".into());
                                 ui.set_is_busy(false);
                             }
-                            UiEvent::Zapret2Enabled(enabled) => ui.set_zapret2_enabled(enabled),
                             UiEvent::TelegramStatus(status) => {
                                 ui.set_telegram_running(status.running);
                                 ui.set_telegram_connections(
@@ -1347,11 +1274,10 @@ impl App {
                             }
                             UiEvent::Status(status) => {
                                 ui.set_status_active_engine(
-                                    status
-                                        .active_engine
-                                        .map(|e| e.slug())
-                                        .unwrap_or_default()
-                                        .into(),
+                                    status.active_executable.unwrap_or_default().into(),
+                                );
+                                ui.set_core_executable(
+                                    status.core_executable.unwrap_or_default().into(),
                                 );
                                 ui.set_status_installed(status.installed);
                                 ui.set_status_installed_version(
@@ -1427,6 +1353,19 @@ impl App {
                                     // on disk; re-scan so its strategies appear without
                                     // needing an app restart.
                                     rebuild_strategies(&ui, &catalog);
+                                    let selected = catalog
+                                        .by_id(&ui.get_selected_strategy())
+                                        .or_else(|| catalog.all().into_iter().next());
+                                    ui.set_selected_strategy(
+                                        selected
+                                            .as_ref()
+                                            .map(|s| s.id.as_str())
+                                            .unwrap_or_default()
+                                            .into(),
+                                    );
+                                    ui.set_selected_item(
+                                        selected.as_ref().map(to_item).unwrap_or_default(),
+                                    );
                                 }
                             }
                             UiEvent::LogLine(line) => {
@@ -1460,32 +1399,11 @@ impl App {
                                 ui.set_core_error(err.clone().into());
                                 report_ui_error(&ui, err);
                             }
-                            UiEvent::EngineMode(mode) => {
-                                let changed = ui.get_engine_mode().as_str() != mode.slug();
-                                ui.set_engine_mode(mode.slug().into());
-                                ui.set_install_dir(
-                                    directories[usize::from(mode == EngineMode::Zapret2)]
-                                        .as_str()
-                                        .into(),
-                                );
-                                ui.set_has_update(false);
-                                ui.set_latest_version("".into());
-                                ui.set_simple_failed(false);
-                                if changed {
-                                    ui.set_core_error("".into());
-                                }
-                                let selected = catalog.all().into_iter().next();
-                                ui.set_selected_strategy(
-                                    selected
-                                        .as_ref()
-                                        .map(|s| s.id.as_str())
-                                        .unwrap_or_default()
-                                        .into(),
-                                );
-                                ui.set_selected_item(
-                                    selected.as_ref().map(to_item).unwrap_or_default(),
-                                );
-                                rebuild_strategies(&ui, &catalog);
+                            UiEvent::ClearTestResults => {
+                                TEST_RESULTS.with(|buffer| buffer.borrow_mut().clear());
+                                ui.set_test_best_id("".into());
+                                ui.set_test_current(0);
+                                ui.set_test_total(0);
                                 rebuild_test_results(&ui);
                             }
                             UiEvent::TestStarted { total } => {
@@ -1562,6 +1480,9 @@ impl App {
                             }
                             UiEvent::Maintenance(m) => {
                                 ui.set_game_filter(m.game_filter.slug().into());
+                                ui.set_youtube_ws_mode(
+                                    m.youtube_ws_mode.unwrap_or_default().into(),
+                                );
                                 ui.set_ipset_mode(m.ipset_mode.slug().into());
                                 ui.set_ipset_lines(m.ipset_lines as i32);
                                 ui.set_ipset_age_days(
@@ -1754,20 +1675,9 @@ impl App {
             let scan_completion = Arc::new(std::sync::Mutex::new(()));
             let mut scan_task: Option<tokio::task::JoinHandle<()>> = None;
             while let Some(cmd) = rx.recv().await {
-                let mut scan_active = scan_task.as_ref().is_some_and(|task| !task.is_finished())
+                let scan_active = scan_task.as_ref().is_some_and(|task| !task.is_finished())
                     || auto_engaging.load(Ordering::SeqCst)
                     || test_running.load(Ordering::SeqCst);
-                if scan_active && requires_scan_handoff(&cmd) {
-                    cancel_scan_before_handoff(
-                        &mut scan_task,
-                        &tester,
-                        &auto_cancelled,
-                        &test_cancelled,
-                        &scan_completion,
-                    )
-                    .await;
-                    scan_active = false;
-                }
                 let Some(cmd) = command_during_scan(cmd, scan_active) else {
                     continue;
                 };
@@ -1796,73 +1706,6 @@ impl App {
                         });
                         break;
                     }
-                    BackendCmd::SetEngineMode(_) | BackendCmd::SetZapret2Enabled(_) => {
-                        if !cfg!(windows) {
-                            continue;
-                        }
-                        let proposal = proposed_engine_preferences(&*config.read().await, &cmd);
-                        if let Some((mode, enabled)) = proposal {
-                            let result: anyhow::Result<()> = async {
-                                #[cfg(windows)]
-                                if enabled {
-                                    config.read().await.validate_engine_directories()?;
-                                }
-                                let previous_mode = config.read().await.effective_engine_mode();
-                                if mode != previous_mode
-                                    || matches!(cmd, BackendCmd::SetZapret2Enabled(false))
-                                {
-                                    if !stop_bypass_before_install(
-                                        &runner,
-                                        &service_ctl,
-                                        &config,
-                                        &event_tx,
-                                    )
-                                    .await
-                                    {
-                                        return Ok(());
-                                    }
-                                    // Do not let an excluded automatic service launch
-                                    // the old engine again at the next Windows boot.
-                                    if service_ctl
-                                        .installed_engine()
-                                        .await
-                                        .is_some_and(|engine| !mode.includes(engine))
-                                    {
-                                        if let Err(error) = service_ctl.remove().await {
-                                            if !elevate_or_report(
-                                                error,
-                                                "service-remove",
-                                                None,
-                                                &config,
-                                                &event_tx,
-                                            )
-                                            .await
-                                            {
-                                                return Ok(());
-                                            }
-                                        }
-                                    }
-                                }
-                                let mut cfg = config.write().await;
-                                save_engine_preferences(&mut cfg, mode, enabled, AppConfig::save)?;
-                                installer.set_engine_mode(mode);
-                                catalog.set_engine_mode(mode);
-                                Ok(())
-                            }
-                            .await;
-                            if let Err(error) = result {
-                                let _ = event_tx.send(UiEvent::Error(format!("{error:#}")));
-                            }
-                        }
-                        // Also restore optimistic controls after validation,
-                        // stop, authorization or save failures.
-                        let cfg = config.read().await;
-                        let _ = event_tx.send(UiEvent::Zapret2Enabled(cfg.zapret2_enabled));
-                        let _ = event_tx.send(UiEvent::EngineMode(cfg.effective_engine_mode()));
-                        drop(cfg);
-                        refresh_and_broadcast(&installer, &runner, &service_ctl, &state, &event_tx)
-                            .await;
-                    }
                     BackendCmd::Install | BackendCmd::Update | BackendCmd::InstallAndEngage => {
                         let engage = matches!(cmd, BackendCmd::InstallAndEngage);
                         // Install and Update are the same backend operation —
@@ -1885,19 +1728,54 @@ impl App {
                         }
                         let event_tx_c = event_tx.clone();
                         let progress_cb = Box::new(move |stage, bytes, total| {
-                            let _ = event_tx_c.send(UiEvent::InstallProgress(stage));
-                            let _ = event_tx_c.send(UiEvent::DownloadProgress { bytes, total });
+                            if !matches!(stage, InstallStage::Done) {
+                                let _ = event_tx_c.send(UiEvent::InstallProgress(stage));
+                                let _ = event_tx_c.send(UiEvent::DownloadProgress { bytes, total });
+                            }
                         });
 
+                        let previous_version = installer.installed_version().await;
                         match installer.install_or_update(progress_cb).await {
                             Ok(_) => {
-                                let _ = event_tx.send(UiEvent::InstallProgress(InstallStage::Done));
                                 // We just installed whatever latest is — always
                                 // drop the "update available" arrow, even if
                                 // version.txt is missing so the read is empty.
                                 let installed =
                                     installer.installed_version().await.unwrap_or_default();
+                                if Some(installed.as_str()) != previous_version.as_deref() {
+                                    let mut cfg = config.write().await;
+                                    cfg.simple_last_good = None;
+                                    cfg.strategy_test_results.clear();
+                                    if let Err(error) = cfg.save() {
+                                        tracing::warn!(
+                                            "Saving preferences after core update: {error:#}"
+                                        );
+                                    }
+                                    let _ = event_tx.send(UiEvent::ClearTestResults);
+                                }
+                                #[cfg(windows)]
+                                if service_ctl.needs_reinstall().await {
+                                    if let Some(strategy) =
+                                        service_replacement(&catalog, &service_ctl, &config).await
+                                    {
+                                        if let Err(error) =
+                                            service_ctl.reinstall_stopped(&strategy).await
+                                        {
+                                            elevate_or_report(
+                                                error,
+                                                "service-reinstall-stopped",
+                                                Some(&strategy.id),
+                                                &config,
+                                                &event_tx,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                                let _ =
+                                    event_tx.send(UiEvent::Maintenance(maintenance.status().await));
                                 let _ = event_tx.send(UiEvent::UpToDate { latest: installed });
+                                let _ = event_tx.send(UiEvent::InstallProgress(InstallStage::Done));
                                 refresh_and_broadcast(
                                     &installer,
                                     &runner,
@@ -2013,7 +1891,6 @@ impl App {
                                     let mut status = runner.detect_running().await;
                                     if status.running_mode != RunningMode::None {
                                         status.active_strategy = Some(strategy_id);
-                                        status.active_engine = Some(strategy.engine);
                                         status.winws_pid = Some(pid);
                                     }
                                     state.set_status(status.clone()).await;
@@ -2060,7 +1937,7 @@ impl App {
                         // once) and verify it quietly in the background. If that
                         // background check fails, we forget the remembered strategy
                         // so the NEXT engage runs a full scan.
-                        // Windows scans compare against a fresh no-bypass baseline.
+                        // Windows scans measure a baseline and rank all candidates.
                         // Keep the existing fast path on macOS.
                         let last_good =
                             if cfg!(windows) || matches!(cmd, BackendCmd::AutoEngageFresh) {
@@ -2483,32 +2360,18 @@ impl App {
                     },
                     BackendCmd::ServiceStart => {
                         #[cfg(windows)]
-                        {
-                            let cfg = config.read().await;
-                            let mode = cfg.effective_engine_mode();
-                            if service_ctl
-                                .installed_engine()
-                                .await
-                                .is_some_and(|engine| !mode.includes(engine))
+                        if service_ctl.needs_reinstall().await {
+                            if let Some(strategy) =
+                                service_replacement(&catalog, &service_ctl, &config).await
                             {
-                                let strategy = ordered_candidates(
-                                    &catalog,
-                                    cfg.last_strategy.as_deref(),
-                                    &cfg.favorites,
-                                )
-                                .into_iter()
-                                .next();
-                                drop(cfg);
-                                if let Some(strategy) = strategy {
-                                    let _ = command_tx
-                                        .try_send(BackendCmd::ServiceInstall(strategy.id));
-                                } else {
-                                    let _ = event_tx.send(UiEvent::Error(
-                                        tr_config(&config, "err.no_strategies_to_test").await,
-                                    ));
-                                }
-                                continue;
+                                let _ =
+                                    command_tx.try_send(BackendCmd::ServiceInstall(strategy.id));
+                            } else {
+                                let _ = event_tx.send(UiEvent::Error(
+                                    tr_config(&config, "err.no_strategies_to_test").await,
+                                ));
                             }
+                            continue;
                         }
                         // Release the WinDivert driver from any user-process bypass so
                         // the service's winws.exe isn't blocked from starting.
@@ -2605,14 +2468,7 @@ impl App {
                         let _ = event_tx.send(UiEvent::Maintenance(maintenance.status().await));
                     }
                     BackendCmd::OpenInstallFolder => {
-                        let cfg = config.read().await;
-                        let install_dir = cfg.engine_install_dir(
-                            if cfg.effective_engine_mode() == EngineMode::Zapret2 {
-                                EngineKind::Zapret2
-                            } else {
-                                EngineKind::Zapret1
-                            },
-                        );
+                        let install_dir = current_install_dir(&config).await;
                         open_external(&install_dir.to_string_lossy());
                     }
                     BackendCmd::OpenIpsetFile => {
@@ -2708,6 +2564,12 @@ impl App {
                             Err(e) => {
                                 let _ = event_tx.send(UiEvent::Error(format!("{:#}", e)));
                             }
+                        }
+                        let _ = event_tx.send(UiEvent::Maintenance(maintenance.status().await));
+                    }
+                    BackendCmd::SetYoutubeWs(mode) => {
+                        if let Err(error) = maintenance.set_youtube_ws(&mode).await {
+                            let _ = event_tx.send(UiEvent::Error(format!("{error:#}")));
                         }
                         let _ = event_tx.send(UiEvent::Maintenance(maintenance.status().await));
                     }

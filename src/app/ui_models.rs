@@ -21,10 +21,7 @@ pub(super) fn is_favorite(id: &str) -> bool {
 
 /// Map a catalog strategy to its Slint row, tagging its current favorite state.
 pub(super) fn to_item(s: &crate::contracts::Strategy) -> StrategyItem {
-    let (mut pretty, alt) = split_alt(&s.display_name);
-    if cfg!(windows) {
-        pretty = format!("{} · {}", s.engine.slug(), pretty);
-    }
+    let (pretty, alt) = split_alt(&s.display_name);
     StrategyItem {
         id: s.id.as_str().into(),
         display_name: s.display_name.as_str().into(),
@@ -169,48 +166,26 @@ pub(super) fn rebuild_logs(ui: &MainWindow) {
 }
 
 /// Rebuild the Slint `test_results` model from the thread-local buffer.
-/// Uses the tester's baseline/reachability/latency ordering as results stream in.
+/// Uses the tester's HTTP/TLS score, ping, and latency ordering as results stream in.
 pub(super) fn rebuild_test_results(ui: &MainWindow) {
     let mut best_id = ui.get_test_best_id().to_string();
-    let mode = crate::contracts::EngineMode::from_slug(&ui.get_engine_mode());
-    let mut sorted = TEST_RESULTS.with(|buffer| results_for_mode(&buffer.borrow(), mode));
+    let mut sorted = TEST_RESULTS.with(|buffer| buffer.borrow().clone());
     if !best_id.is_empty() && !sorted.iter().any(|result| result.id == best_id) {
         best_id.clear();
         ui.set_test_best_id("".into());
     }
-    sorted.sort_by(|a, b| {
-        b.eligible()
-            .cmp(&a.eligible())
-            .then_with(|| {
-                (i64::from(b.improved) - i64::from(b.regressed))
-                    .cmp(&(i64::from(a.improved) - i64::from(a.regressed)))
-            })
-            .then_with(|| b.ok.cmp(&a.ok))
-            .then_with(|| a.regressed.cmp(&b.regressed))
-            .then_with(|| {
-                let al = if !cfg!(windows) && a.avg_latency_ms == 0 {
-                    u32::MAX
-                } else {
-                    a.avg_latency_ms
-                };
-                let bl = if !cfg!(windows) && b.avg_latency_ms == 0 {
-                    u32::MAX
-                } else {
-                    b.avg_latency_ms
-                };
-                al.cmp(&bl)
-            })
-    });
+    crate::zapret::tester::rank_results(&mut sorted);
     let items: Vec<TestResultItem> = sorted
         .iter()
         .enumerate()
         .map(|(i, r)| {
             let (pretty, alt) = split_alt(&r.display_name);
+            let checks = r.windows_checks.unwrap_or_default();
             TestResultItem {
-                engine: r.engine.slug().into(),
-                baseline: r.baseline_ok as i32,
-                improved: r.improved as i32,
-                regressed: r.regressed as i32,
+                unsupported: checks.unsupported as i32,
+                ping_ok: checks.ping_ok as i32,
+                ping_total: checks.ping_total as i32,
+                start_failed: checks.start_failed,
                 id: r.id.as_str().into(),
                 display_name: r.display_name.as_str().into(),
                 pretty: pretty.into(),
@@ -225,75 +200,4 @@ pub(super) fn rebuild_test_results(ui: &MainWindow) {
         })
         .collect();
     ui.set_test_results(Rc::new(slint::VecModel::from(items)).into());
-}
-
-/// Keep the complete saved scan while showing only results that the current
-/// engine mode can launch. macOS does not have Windows engine selection.
-fn results_for_mode(
-    results: &[crate::contracts::StrategyTestResult],
-    mode: crate::contracts::EngineMode,
-) -> Vec<crate::contracts::StrategyTestResult> {
-    results
-        .iter()
-        .filter(|result| !cfg!(windows) || mode.includes(result.engine))
-        .cloned()
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{line_passes, parse_log_line, results_for_mode};
-    use crate::contracts::{EngineKind, EngineMode, StrategyTestResult};
-
-    #[test]
-    fn saved_test_results_follow_engine_mode_without_losing_other_engine_history() {
-        let history = vec![
-            StrategyTestResult {
-                id: "general".into(),
-                engine: EngineKind::Zapret1,
-                ..Default::default()
-            },
-            StrategyTestResult {
-                id: "zapret2:multisplit".into(),
-                engine: EngineKind::Zapret2,
-                ..Default::default()
-            },
-        ];
-        let first = results_for_mode(&history, EngineMode::Zapret1);
-        let second = results_for_mode(&history, EngineMode::Zapret2);
-        if cfg!(windows) {
-            assert_eq!(first.len(), 1);
-            assert_eq!(first[0].id, "general");
-            assert_eq!(second.len(), 1);
-            assert_eq!(second[0].id, "zapret2:multisplit");
-        } else {
-            assert_eq!(first, history);
-            assert_eq!(second, history);
-        }
-        assert_eq!(results_for_mode(&history, EngineMode::Auto), history);
-    }
-
-    #[test]
-    fn log_filter_matches_severity_instead_of_message() {
-        let warning = "2026-09-30T12:34:56.123+03:00 WARN tester: INFO endpoint returned ERROR";
-        assert!(line_passes(warning, "endpoint", "WARN"));
-        assert!(!line_passes(warning, "", "INFO"));
-        assert!(!line_passes(warning, "", "ERROR"));
-        assert!(!line_passes("an INFO message without severity", "", "INFO"));
-        assert!(line_passes("WARNING tester: unavailable", "", "WARN"));
-        assert!(line_passes("ERR tester: unavailable", "", "ERROR"));
-        assert!(line_passes(warning, "error", "ALL"));
-    }
-
-    #[test]
-    fn log_line_keeps_local_time_and_shortens_target() {
-        let item = parse_log_line(
-            7,
-            "2026-09-30T12:34:56.123+03:00  INFO zapret_ui::zapret::tester: ready",
-        );
-        assert_eq!(item.line_no, 7);
-        assert_eq!(item.timestamp.as_str(), "12:34:56");
-        assert_eq!(item.level.as_str(), "INFO");
-        assert_eq!(item.message.as_str(), "tester: ready");
-    }
 }

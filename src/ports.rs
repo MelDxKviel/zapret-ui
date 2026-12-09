@@ -33,7 +33,6 @@ pub trait TelegramProxy: Send + Sync {
 
 #[async_trait::async_trait]
 pub trait Installer: Send + Sync {
-    fn set_engine_mode(&self, _mode: crate::contracts::EngineMode) {}
     async fn is_installed(&self) -> bool;
     async fn installed_version(&self) -> Option<String>;
     async fn latest_version(&self) -> anyhow::Result<String>;
@@ -66,14 +65,22 @@ pub trait Runner: Send + Sync {
 
 #[async_trait::async_trait]
 pub trait ServiceCtl: Send + Sync {
-    /// Identity of the registered engine even while its service is stopped.
-    async fn installed_engine(&self) -> Option<crate::contracts::EngineKind> {
-        None
+    /// A registered service may still point at a retired bundle or core version.
+    async fn needs_reinstall(&self) -> bool {
+        false
     }
     async fn install(&self, strategy: &Strategy) -> anyhow::Result<()>;
     /// Stage the core in an administrator-owned directory and install/start it.
     async fn install_protected(&self, strategy: &Strategy) -> anyhow::Result<()> {
         self.install(strategy).await
+    }
+    #[cfg(windows)]
+    async fn reinstall_stopped(&self, _strategy: &Strategy) -> anyhow::Result<()> {
+        anyhow::bail!("Service replacement is unavailable")
+    }
+    #[cfg(windows)]
+    async fn registered_strategy(&self) -> Option<String> {
+        None
     }
     async fn remove(&self) -> anyhow::Result<()>;
     async fn start(&self) -> anyhow::Result<()>;
@@ -84,7 +91,6 @@ pub trait ServiceCtl: Send + Sync {
 }
 
 pub trait StrategyCatalog: Send + Sync {
-    fn set_engine_mode(&self, _mode: crate::contracts::EngineMode) {}
     fn all(&self) -> Vec<Strategy>;
     fn by_id(&self, id: &str) -> Option<Strategy>;
     fn by_category(&self, c: Category) -> Vec<Strategy>;
@@ -109,10 +115,9 @@ pub trait StrategyTester: Send + Sync {
         on_progress: TestProgressCb,
     ) -> anyhow::Result<Vec<StrategyTestResult>>;
 
-    /// Simple-mode auto-engage: Windows compares all candidates against a
-    /// no-bypass baseline, then leaves the best improving (or nonregressing on
-    /// an already reachable network) strategy running. macOS keeps its existing
-    /// first-working selection. Candidate order preserves last-good priority.
+    /// Windows ranks candidates by successful HTTP/TLS checks, then ping and
+    /// latency. macOS can stop after its first successful candidate. Candidate
+    /// order preserves last-good priority when scores are equal.
     /// `on_progress` fires before each candidate. Honours [`Self::cancel`].
     async fn auto_engage(
         &self,
@@ -159,6 +164,9 @@ pub trait Maintenance: Send + Sync {
     async fn status(&self) -> MaintenanceStatus;
     /// Persist the game filter mode (writes/removes `utils\game_filter.enabled`).
     async fn set_game_filter(&self, mode: GameFilterMode) -> anyhow::Result<()>;
+    async fn set_youtube_ws(&self, _mode: &str) -> anyhow::Result<()> {
+        anyhow::bail!("YouTube WS is unavailable for this core")
+    }
     /// Switch `ipset-all.txt` to the target any/none/loaded state (with backup).
     async fn set_ipset_mode(&self, mode: IpsetMode) -> anyhow::Result<()>;
     /// Download the latest ipset list into `lists\ipset-all.txt`. Returns the

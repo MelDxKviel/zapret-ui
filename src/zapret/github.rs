@@ -16,6 +16,8 @@ pub struct GithubAsset {
     pub name: String,
     pub browser_download_url: String,
     pub size: u64,
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -43,7 +45,7 @@ impl GithubClient {
             let name = if cfg!(target_os = "macos") {
                 "release_cache_macos.json"
             } else {
-                "release_cache.json"
+                "release_cache_flowseal_windows.json"
             };
             return Some(cache_dir.join(name));
         }
@@ -75,101 +77,56 @@ impl GithubClient {
     }
 
     #[cfg(not(target_os = "macos"))]
-    async fn fetch_branch_commit(&self, branch: &str) -> Result<String> {
-        let url =
-            format!("https://github.com/Flowseal/zapret-discord-youtube/commits/{branch}.atom");
-        let resp = self
-            .client
-            .get(&url)
-            .header(USER_AGENT, "zapret-ui-updater")
-            .send()
-            .await
-            .context("Failed to fetch upstream commit feed")?;
-        if !resp.status().is_success() {
-            anyhow::bail!("commit feed returned HTTP {}", resp.status());
-        }
-        let body = resp
-            .text()
-            .await
-            .context("Failed to read upstream commit feed")?;
-        parse_first_commit_sha(&body)
-            .ok_or_else(|| anyhow::anyhow!("Could not resolve the latest upstream commit SHA"))
-    }
-
-    #[cfg(not(target_os = "macos"))]
     pub async fn get_latest_release(&self) -> Result<GithubRelease> {
-        // NOTE: api.github.com is blocked by many RU ISPs/DPI (the exact thing zapret bypasses).
-        // We deliberately avoid it. First resolve `main` to an immutable commit from the atom feed,
-        // then read version.txt and download the codeload archive for that exact commit.
-        const BRANCH: &str = "main";
-        let commit_sha = match self.fetch_branch_commit(BRANCH).await {
-            Ok(sha) => sha,
-            Err(e) => {
-                if let Some(cached) = self.read_cache() {
-                    tracing::warn!("commit resolve failed ({e:#}), returning stale cache");
-                    return Ok(cached.release);
-                }
-                return Err(e)
-                    .context("Failed to resolve Flowseal/zapret-discord-youtube main commit");
-            }
-        };
-        let version_url = format!(
-            "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/{commit_sha}/.service/version.txt"
-        );
-        let zip_url =
-            format!("https://codeload.github.com/Flowseal/zapret-discord-youtube/zip/{commit_sha}");
-
-        tracing::info!("Fetching zapret version from {}", version_url);
-
-        let version = match self
-            .client
-            .get(&version_url)
-            .header(USER_AGENT, "zapret-ui-updater")
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => resp
+        let result = async {
+            let releases = self
+                .client
+                .get(format!("{WINDOWS_REPO}/releases.atom"))
+                .header(USER_AGENT, "zapret-ui-updater")
+                .send()
+                .await?
+                .error_for_status()?
                 .text()
-                .await
-                .map(|t| t.trim().to_string())
-                .unwrap_or_else(|_| commit_sha.chars().take(12).collect()),
-            Ok(resp) => {
-                tracing::warn!("version.txt request returned {}", resp.status());
-                // Cache fallback before giving up
-                if let Some(cached) = self.read_cache() {
-                    tracing::warn!("Returning stale cached version");
-                    return Ok(cached.release);
-                }
-                commit_sha.chars().take(12).collect()
+                .await?;
+            let tag = latest_windows_tag(&releases)
+                .context("No stable Flowseal 2.x or newer release in the feed")?;
+            let assets = self
+                .client
+                .get(format!("{WINDOWS_REPO}/releases/expanded_assets/{tag}"))
+                .header(USER_AGENT, "zapret-ui-updater")
+                .send()
+                .await?
+                .error_for_status()?
+                .text()
+                .await?;
+            let digest = windows_zip_digest(&assets, &tag)
+                .context("Flowseal release has no Windows ZIP with a published SHA-256")?;
+            let name = windows_zip_name(&tag);
+            Ok::<_, anyhow::Error>(GithubRelease {
+                html_url: format!("{WINDOWS_REPO}/releases/tag/{tag}"),
+                assets: vec![GithubAsset {
+                    browser_download_url: format!("{WINDOWS_REPO}/releases/download/{tag}/{name}"),
+                    name,
+                    size: 0,
+                    sha256: Some(digest),
+                }],
+                tag_name: tag,
+            })
+        }
+        .await;
+        match result {
+            Ok(release) => {
+                self.write_cache(&release);
+                Ok(release)
             }
-            Err(e) => {
-                if let Some(cached) = self.read_cache() {
-                    tracing::warn!("version fetch failed ({e}), returning stale cache");
-                    return Ok(cached.release);
+            Err(error) => match self.read_cache() {
+                Some(cached) if valid_windows_cache(&cached.release) => {
+                    tracing::warn!("Flowseal release lookup failed ({error:#}); using cache");
+                    Ok(cached.release)
                 }
-                return Err(e).context(
-                    "Failed to fetch zapret version (raw.githubusercontent.com unreachable)",
-                );
-            }
-        };
-
-        let release = GithubRelease {
-            tag_name: version.clone(),
-            html_url: "https://github.com/Flowseal/zapret-discord-youtube".to_string(),
-            assets: vec![GithubAsset {
-                name: format!("zapret-discord-youtube-{version}.zip"),
-                browser_download_url: zip_url.clone(),
-                size: 0,
-            }],
-        };
-
-        tracing::info!(
-            "Resolved zapret release: {} -> {}",
-            release.tag_name,
-            zip_url
-        );
-        self.write_cache(&release);
-        Ok(release)
+                _ => Err(error).context("Cannot fetch the official Flowseal Windows release"),
+            },
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -192,6 +149,7 @@ impl GithubClient {
                     name: ASSET.into(),
                     browser_download_url: format!("{REPO}/releases/download/{tag}/{ASSET}"),
                     size: 0,
+                    sha256: None,
                 }],
                 tag_name: tag,
             })
@@ -213,20 +171,55 @@ impl GithubClient {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+const WINDOWS_REPO: &str = "https://github.com/Flowseal/zapret-discord-youtube";
+
+#[cfg(not(target_os = "macos"))]
+fn windows_zip_name(tag: &str) -> String {
+    format!("zapret-discord-youtube-{tag}.zip")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn valid_windows_cache(release: &GithubRelease) -> bool {
+    let tag = &release.tag_name;
+    let name = windows_zip_name(tag);
+    let [asset] = release.assets.as_slice() else {
+        return false;
+    };
+    windows_version(tag).is_some()
+        && asset.name == name
+        && asset.browser_download_url == format!("{WINDOWS_REPO}/releases/download/{tag}/{name}")
+        && asset.sha256.as_ref().is_some_and(|digest| {
+            digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
 #[cfg(any(not(target_os = "macos"), test))]
-fn parse_first_commit_sha(body: &str) -> Option<String> {
-    for marker in ["/commit/", "Grit::Commit/"] {
-        let mut rest = body;
-        while let Some(idx) = rest.find(marker) {
-            let start = idx + marker.len();
-            let candidate: String = rest[start..].chars().take(40).collect();
-            if candidate.len() == 40 && candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Some(candidate);
-            }
-            rest = &rest[start..];
-        }
-    }
-    None
+fn windows_version(tag: &str) -> Option<semver::Version> {
+    let version = semver::Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()?;
+    (version.major >= 2 && version.pre.is_empty() && version.build.is_empty()).then_some(version)
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn latest_windows_tag(atom: &str) -> Option<String> {
+    crate::release_feed::tags(atom)
+        .into_iter()
+        .filter_map(|tag| windows_version(&tag).map(|version| (version, tag)))
+        .max_by(|(first, _), (second, _)| first.cmp(second))
+        .map(|(_, tag)| tag)
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn windows_zip_digest(html: &str, tag: &str) -> Option<String> {
+    let asset = format!(
+        r#"href="/Flowseal/zapret-discord-youtube/releases/download/{tag}/zapret-discord-youtube-{tag}.zip""#
+    );
+    html.split("</li>").find_map(|row| {
+        let (_, tail) = row.split_once(&asset)?;
+        let (_, hash) = tail.split_once("sha256:")?;
+        let digest: String = hash.chars().take_while(char::is_ascii_hexdigit).collect();
+        (digest.len() == 64).then(|| digest.to_ascii_lowercase())
+    })
 }
 
 #[cfg(test)]
@@ -234,11 +227,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_commit_sha_from_atom_link() {
-        let body = r#"<feed><entry><link href="https://github.com/Flowseal/zapret-discord-youtube/commit/0123456789abcdef0123456789abcdef01234567" /></entry></feed>"#;
+    fn selects_the_latest_stable_flowseal_v2_release() {
+        let atom = ["2.2.0-rc1", "2.0.0", "2.0.1", "1.10.4"].map(|tag| {
+            format!(r#"<entry><link href="https://github.com/Flowseal/zapret-discord-youtube/releases/tag/{tag}"/></entry>"#)
+        }).join("");
+        assert_eq!(latest_windows_tag(&atom).as_deref(), Some("2.0.1"));
+    }
+
+    #[test]
+    fn windows_checksum_must_come_from_the_exact_zip_asset_row() {
+        let hash = "c".repeat(64);
+        let archive = r#"<li><a href="/Flowseal/zapret-discord-youtube/releases/download/2.0.0/zapret-discord-youtube-2.0.0.zip">ZIP</a>"#;
+        let other = format!(
+            r#"<li><a href="/archive/refs/tags/2.0.0.zip">Source</a><span>sha256:{hash}</span></li>"#
+        );
+        assert!(windows_zip_digest(&format!("{archive}</li>{other}"), "2.0.0").is_none());
         assert_eq!(
-            parse_first_commit_sha(body).as_deref(),
-            Some("0123456789abcdef0123456789abcdef01234567")
+            windows_zip_digest(
+                &format!("{archive}<span>sha256:{hash}</span></li>{other}"),
+                "2.0.0"
+            ),
+            Some(hash)
         );
     }
 }

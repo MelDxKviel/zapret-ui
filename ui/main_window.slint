@@ -139,10 +139,8 @@ export component MainWindow inherits Window {
     in-out property <string> status_running_mode: "None";
     in-out property <string> status_active_strategy: "";
     in-out property <string> status_active_engine: "";
-    in-out property <bool> supports_engine_selection: false;
-    in-out property <bool> zapret2_enabled: false;
-    callback set_zapret2_enabled(bool);
-    in-out property <string> engine_mode: "zapret1";
+    in-out property <string> core_executable: "";
+    private property <string> platform_core: I18n.macos ? "utunws" : (root.core_executable != "" ? root.core_executable : "winws2.exe");
     in-out property <string> core_error: "";
     in-out property <int> status_winws_pid: 0;
     in-out property <bool> status_service_installed: false;
@@ -265,7 +263,6 @@ export component MainWindow inherits Window {
     in-out property <string> scan_kind: "";
     in-out property <int> scan_index: 0;
     in-out property <int> scan_total: 0;
-    in-out property <string> scan_engine: "";
     in-out property <string> scan_strategy: "";
     callback cancel_scan_clicked();
     in-out property <int> test_current: 0;
@@ -370,7 +367,6 @@ export component MainWindow inherits Window {
 
     // ── Callbacks to Rust ──
     callback start_clicked(string);
-    callback set_engine_mode(string);
     callback install_and_engage();
     callback stop_clicked();
     // Simple-mode dial: auto-pick a working strategy / cancel that run.
@@ -401,6 +397,8 @@ export component MainWindow inherits Window {
     callback open_log_file_clicked();
     callback open_url_clicked(string);
     callback set_language(string);
+    in-out property <string> youtube_ws_mode: "";
+    callback set_youtube_ws(string);
     callback set_game_filter(string);
     callback set_ipset_mode(string);
     callback update_ipset_clicked();
@@ -692,7 +690,6 @@ export component MainWindow inherits Window {
             if root.current_page == "home" : Fade {
                 HomePage {
                     width: 100%; height: 100%;
-                    show_core_tuning: !root.supports_engine_selection || root.engine_mode == "zapret1";
                     game_filter <=> root.game_filter;
                     ipset_mode <=> root.ipset_mode;
                     ipset_lines: root.ipset_lines;
@@ -712,20 +709,14 @@ export component MainWindow inherits Window {
                     strategy_count: root.total_strategy_count;
                     app_version: root.app_version;
                     uptime: root.uptime;
-                    supports_engine_selection: root.supports_engine_selection;
-                    engine_mode: root.engine_mode;
-                    active_engine: root.status_active_engine;
-                    start_engine: I18n.macos ? "utunws" : root.engine_mode;
+                    active_engine: root.status_active_engine != "" ? root.status_active_engine : root.platform_core;
+                    start_engine: root.platform_core;
                     scan_kind: root.scan_kind;
                     scan_index: root.scan_index;
                     scan_total: root.scan_total;
-                    scan_engine: root.scan_engine;
                     scan_strategy: root.scan_strategy;
                     core_error: root.core_error;
                     download_progress: root.progress;
-                    engine_selected(mode) => {
-                        if (mode != root.engine_mode) { root.core_error = ""; root.is_busy = true; root.set_engine_mode(mode); }
-                    }
                     engage_clicked => {
                         root.core_error = "";
                         root.simple_failed = false;
@@ -800,7 +791,7 @@ export component MainWindow inherits Window {
                 MonitorPage {
                     status: root.status;
                     running: root.running;
-                    engine: !root.supports_engine_selection ? "utunws" : root.status_active_engine == "" ? root.engine_mode : root.status_active_engine;
+                    engine: root.status_active_engine != "" ? root.status_active_engine : root.platform_core;
                     strategy: root.active_item.display_name;
                     interfaces: root.monitor_interfaces;
                     interface <=> root.monitor_interface;
@@ -823,7 +814,7 @@ export component MainWindow inherits Window {
                     checks-stale: root.monitor_checked_at != "" && root.monitor_checked_context != root.monitor_context;
                     sampled-at: root.monitor_sampled_at;
                     game-filter: root.game_filter;
-                    supports-game-filter: root.supports_engine_selection && root.engine_mode == "zapret1";
+                    supports-game-filter: !I18n.macos;
                     ipset-mode: root.ipset_mode;
                     ipset-lines: root.ipset_lines;
                     telegram-visible: root.show_telegram_proxy;
@@ -869,21 +860,16 @@ export component MainWindow inherits Window {
 
             if root.current_page == "settings" : Fade {
                 SettingsPage {
-                    supports_engine_selection: root.supports_engine_selection;
-                    zapret2_enabled <=> root.zapret2_enabled;
+                    youtube_ws_mode <=> root.youtube_ws_mode;
+                    youtube_ws_changed(v) => { root.set_youtube_ws(v); }
                     core_busy: root.is_busy;
-                    engine_busy: root.is_busy && root.scan_kind == "";
                     core_error: root.core_error;
                     core_installing: root.pending_op == "install";
                     core_progress: root.progress;
                     dismiss_core_error => { root.core_error = ""; }
-                    engine_mode: root.engine_mode;
                     core_version: root.status_installed_version;
-                    zapret2_changed(enabled) => { root.core_error = ""; root.is_busy = true; root.set_zapret2_enabled(enabled); }
-                    engine_selected(mode) => { if (mode != root.engine_mode) { root.core_error = ""; root.is_busy = true; root.set_engine_mode(mode); } }
                     install_core_clicked => { root.core_error = ""; root.is_busy = true; root.install_clicked(); }
                     update_core_clicked => { root.core_error = ""; root.is_busy = true; root.update_clicked(); }
-                    show_core_tuning: !root.supports_engine_selection || root.engine_mode == "zapret1";
                     width: 100%;
                     height: 100%;
                     autostart <=> root.autostart;

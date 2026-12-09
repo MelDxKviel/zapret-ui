@@ -55,7 +55,8 @@ impl Runner for MockRunner {
     }
     async fn detect_running(&self) -> RuntimeStatus {
         RuntimeStatus {
-            active_engine: None,
+            core_executable: None,
+            active_executable: None,
             installed: true,
             installed_version: Some("v1.0.0-mock".to_string()),
             running_mode: RunningMode::None,
@@ -102,32 +103,22 @@ struct MockCatalog;
 
 impl MockCatalog {
     fn sample() -> Vec<Strategy> {
-        let mut presets: Vec<Strategy> = ["general", "general (ALT)", "general (ALT2)"]
-            .iter()
-            .map(|name| Strategy {
-                engine: Default::default(),
-                id: name.to_string(),
-                display_name: name.to_string(),
-                category: Category::Mixed,
-                description: "Mock preset for UI-only preview".to_string(),
-                winws_args: vec!["--wf-tcp=80,443".to_string()],
-                requires_lists: vec![],
-            })
-            .collect();
-        if cfg!(windows) {
-            for name in ["multisplit", "multidisorder", "fakedsplit"] {
-                presets.push(Strategy {
-                    id: format!("zapret2:{name}"),
-                    engine: EngineKind::Zapret2,
-                    display_name: name.into(),
-                    category: Category::Mixed,
-                    description: "Mock zapret2 preset".into(),
-                    winws_args: vec![],
-                    requires_lists: vec![],
-                });
-            }
-        }
-        presets
+        [
+            "general",
+            "general (ALT)",
+            "general (ALT2)",
+            "general (ALT3)",
+        ]
+        .iter()
+        .map(|name| Strategy {
+            id: name.to_string(),
+            display_name: name.to_string(),
+            category: Category::Mixed,
+            description: "Mock preset for UI-only preview".to_string(),
+            winws_args: vec!["--wf-tcp=80,443".to_string()],
+            requires_lists: vec![],
+        })
+        .collect()
     }
 }
 
@@ -148,14 +139,7 @@ fn set_mock_running(ui: &MainWindow) {
         ui.set_status_running_mode("WindowsService".into());
         ui.set_status_service_installed(true);
     } else {
-        ui.set_status_active_engine(
-            if ui.get_engine_mode() == "zapret2" {
-                "zapret2"
-            } else {
-                "zapret1"
-            }
-            .into(),
-        );
+        ui.set_status_active_engine("winws2.exe".into());
         ui.set_status_running_mode("UserProcess".into());
     }
 }
@@ -169,13 +153,11 @@ fn main() -> anyhow::Result<()> {
         &std::env::var("ZAPRET_UI_PREVIEW_THEME").unwrap_or_else(|_| "system".into()),
     )?;
     let ui = MainWindow::new()?;
-    ui.set_supports_engine_selection(cfg!(windows));
     {
         let weak = ui.as_weak();
         ui.on_cancel_scan_clicked(move || {
             if let Some(ui) = weak.upgrade() {
                 ui.set_scan_kind("".into());
-                ui.set_scan_engine("".into());
                 ui.set_scan_strategy("".into());
                 ui.set_test_running(false);
                 ui.set_status_running_mode("None".into());
@@ -185,30 +167,10 @@ fn main() -> anyhow::Result<()> {
     }
     {
         let w = ui.as_weak();
-        ui.on_set_engine_mode(move |mode| {
-            if let Some(ui) = w.upgrade() {
-                ui.set_engine_mode(mode.clone());
-                ui.set_status_running_mode("None".into());
-                ui.set_status_active_engine("".into());
-                ui.set_is_busy(false);
-                println!("[MOCK] engine mode: {mode}");
-            }
-        });
-    }
-    {
-        let w = ui.as_weak();
         ui.on_install_and_engage(move || {
             if let Some(ui) = w.upgrade() {
                 ui.set_status_installed(true);
                 set_mock_running(&ui);
-                ui.set_status_active_engine(
-                    if ui.get_engine_mode() == "zapret2" {
-                        "zapret2"
-                    } else {
-                        "zapret1"
-                    }
-                    .into(),
-                );
                 ui.set_is_busy(false);
             }
         });
@@ -250,14 +212,7 @@ fn main() -> anyhow::Result<()> {
             if let Some(ui) = ui_weak.upgrade() {
                 let favs = favorites.borrow();
                 let q = ui.get_strategies_query().to_string().trim().to_lowercase();
-                let all = MockCatalog
-                    .all()
-                    .into_iter()
-                    .filter(|s| {
-                        !cfg!(windows)
-                            || EngineMode::from_slug(&ui.get_engine_mode()).includes(s.engine)
-                    })
-                    .collect::<Vec<_>>();
+                let all = MockCatalog.all();
                 ui.set_total_strategy_count(all.len() as i32);
                 let mut list: Vec<Strategy> = all
                     .into_iter()
@@ -296,41 +251,6 @@ fn main() -> anyhow::Result<()> {
     };
     let _ = &catalog;
     rebuild_strategies();
-    {
-        let w = ui.as_weak();
-        let rebuild = rebuild_strategies.clone();
-        ui.on_set_engine_mode(move |mode| {
-            if let Some(ui) = w.upgrade() {
-                ui.set_scan_kind("".into());
-                ui.set_test_running(false);
-                ui.set_engine_mode(mode);
-                ui.set_status_running_mode("None".into());
-                ui.set_status_active_engine("".into());
-                ui.set_selected_item(StrategyItem::default());
-                ui.set_selected_strategy("".into());
-                ui.set_is_busy(false);
-                rebuild();
-            }
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        let rebuild = rebuild_strategies.clone();
-        ui.on_set_zapret2_enabled(move |enabled| {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_zapret2_enabled(enabled);
-                if !enabled {
-                    ui.set_engine_mode("zapret1".into());
-                }
-                ui.set_scan_kind("".into());
-                ui.set_test_running(false);
-                ui.set_status_running_mode("None".into());
-                ui.set_status_active_engine("".into());
-                ui.set_is_busy(false);
-                rebuild();
-            }
-        });
-    }
     {
         let favorites = favorites.clone();
         let rebuild_strategies = rebuild_strategies.clone();
@@ -675,17 +595,10 @@ fn main() -> anyhow::Result<()> {
                                 return;
                             }
                             ui.set_scan_index(step as i32);
-                            let engine = if ui.get_engine_mode() == "zapret2" {
-                                EngineKind::Zapret2
-                            } else {
-                                EngineKind::Zapret1
-                            };
                             let strategy = MockCatalog::sample()
                                 .into_iter()
-                                .filter(|strategy| strategy.engine == engine)
                                 .nth(step as usize - 1)
                                 .unwrap();
-                            ui.set_scan_engine(engine.slug().into());
                             ui.set_scan_strategy(strategy.display_name.as_str().into());
                             ui.set_engage_index(step as i32);
                             ui.set_engage_total(3);
@@ -694,10 +607,10 @@ fn main() -> anyhow::Result<()> {
                             let (pretty, alt) = split_alt(&strategy.display_name);
                             ui.set_test_current_alt(alt.as_str().into());
                             rows.push(TestResultItem {
-                                engine: engine.slug().into(),
-                                baseline: 1,
-                                improved: step as i32 * 4 - 1,
-                                regressed: 0,
+                                unsupported: if cfg!(windows) { 3 } else { 0 },
+                                ping_ok: 7,
+                                ping_total: 16,
+                                start_failed: false,
                                 id: strategy.id.as_str().into(),
                                 display_name: strategy.display_name.as_str().into(),
                                 pretty: pretty.as_str().into(),
@@ -722,7 +635,6 @@ fn main() -> anyhow::Result<()> {
                                 ui.set_test_current_strategy("".into());
                                 ui.set_test_current_alt("".into());
                                 ui.set_scan_kind("".into());
-                                ui.set_scan_engine("".into());
                                 ui.set_scan_strategy("".into());
                                 ui.set_active_item(StrategyItem {
                                     id: strategy.id.as_str().into(),
@@ -800,10 +712,10 @@ fn main() -> anyhow::Result<()> {
                           latency: i32,
                           rank: i32,
                           best: bool| TestResultItem {
-                    engine: EngineKind::for_strategy_id(id).slug().into(),
-                    baseline: 1,
-                    improved: (ok - 1).max(0),
-                    regressed: 0,
+                    unsupported: if cfg!(windows) { 3 } else { 0 },
+                    ping_ok: 7,
+                    ping_total: 16,
+                    start_failed: false,
                     id: id.into(),
                     display_name: id.into(),
                     pretty: pretty.into(),
@@ -815,18 +727,9 @@ fn main() -> anyhow::Result<()> {
                     is_best: best,
                     favorite: false,
                 };
-                let rows = vec![
+                let mut rows = vec![
                     mk("general (ALT2)", "general", "ALT2", 12, 12, 184, 1, true),
-                    mk(
-                        "zapret2:multisplit",
-                        "multisplit",
-                        "",
-                        10,
-                        12,
-                        203,
-                        2,
-                        false,
-                    ),
+                    mk("general (ALT3)", "general", "ALT3", 10, 12, 203, 2, false),
                     mk("general (ALT)", "general", "ALT", 7, 12, 311, 3, false),
                     mk(
                         "general (SIMPLE FAKE)",
@@ -839,13 +742,10 @@ fn main() -> anyhow::Result<()> {
                         false,
                     ),
                 ];
-                let mode = EngineMode::from_slug(&ui.get_engine_mode());
-                let mut rows: Vec<_> = rows
-                    .into_iter()
-                    .filter(|row| {
-                        !cfg!(windows) || mode.includes(EngineKind::for_strategy_id(&row.id))
-                    })
-                    .collect();
+                if cfg!(windows) {
+                    rows[3].start_failed = true;
+                    rows[3].total = 0;
+                }
                 for (index, row) in rows.iter_mut().enumerate() {
                     row.rank = index as i32 + 1;
                     row.is_best = index == 0 && row.ok > 0;
@@ -872,6 +772,17 @@ fn main() -> anyhow::Result<()> {
 
     // DPI bypass tuning (mock): seed initial state and echo the callbacks.
     ui.set_game_filter("off".into());
+    if cfg!(windows) {
+        ui.set_youtube_ws_mode("ws-disorder".into());
+    }
+    {
+        let weak = ui.as_weak();
+        ui.on_set_youtube_ws(move |mode| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_youtube_ws_mode(mode);
+            }
+        });
+    }
     ui.set_ipset_mode("loaded".into());
     ui.set_ipset_lines(2048);
     // Old enough to demo the "list is getting stale" reminder on the home page.
@@ -1071,11 +982,6 @@ fn main() -> anyhow::Result<()> {
     // and/or force a window size, e.g.
     //   ZAPRET_UI_PREVIEW_PAGE=tester ZAPRET_UI_PREVIEW_SIZE=940x900 cargo run --example ui_only
     // The tester page also gets its mock results filled in so the ranked list renders.
-    if let Ok(engine) = std::env::var("ZAPRET_UI_PREVIEW_ENGINE") {
-        ui.set_zapret2_enabled(cfg!(windows));
-        ui.set_engine_mode(engine.into());
-        rebuild_strategies();
-    }
     if let Ok(error) = std::env::var("ZAPRET_UI_PREVIEW_ERROR") {
         ui.set_core_error(error.into());
     }
@@ -1114,11 +1020,7 @@ fn main() -> anyhow::Result<()> {
         match state.as_str() {
             "active" => {
                 set_mock_running(&ui);
-                let strategy = if ui.get_engine_mode() == "zapret2" {
-                    MockCatalog.by_id("zapret2:multisplit").unwrap()
-                } else {
-                    MockCatalog.by_id("general (ALT2)").unwrap()
-                };
+                let strategy = MockCatalog.by_id("general (ALT2)").unwrap();
                 ui.set_status_active_strategy(strategy.id.as_str().into());
                 ui.set_status_winws_pid(4242);
                 ui.set_status_uptime(3725);
@@ -1149,8 +1051,7 @@ fn main() -> anyhow::Result<()> {
                 ui.set_scan_kind("auto".into());
                 ui.set_scan_index(2);
                 ui.set_scan_total(25);
-                ui.set_scan_engine("zapret2".into());
-                ui.set_scan_strategy("TLS / HTTP · multisplit".into());
+                ui.set_scan_strategy("general (ALT2)".into());
                 ui.set_pending_op("start".into());
                 ui.set_is_busy(true);
                 ui.set_engage_index(2);
@@ -1158,7 +1059,7 @@ fn main() -> anyhow::Result<()> {
             }
             "error" => {
                 ui.set_simple_failed(true);
-                ui.set_core_error("Не удалось запустить zapret2: winws2.exe отсутствует в каталоге ядра. Повторите установку в настройках.".into());
+                ui.set_core_error("Не удалось запустить ядро: winws2.exe отсутствует в каталоге ядра. Повторите установку в настройках.".into());
             }
             "uninstalled" => ui.set_status_installed(false),
             _ => {}

@@ -1,6 +1,6 @@
-use crate::contracts::{Category, GameFilterMode, Strategy};
+use crate::contracts::{Category, Strategy};
 use crate::ports::StrategyCatalog;
-use crate::zapret::batparse;
+use crate::zapret::batparse::{self, PresetSettings};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
@@ -14,7 +14,7 @@ struct FileFingerprint {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CatalogFingerprint {
-    game_filter: GameFilterMode,
+    settings: PresetSettings,
     bats: Vec<FileFingerprint>,
 }
 
@@ -40,7 +40,7 @@ impl LocalStrategyCatalog {
         }
     }
 
-    fn fingerprint(&self, gf: GameFilterMode) -> CatalogFingerprint {
+    fn fingerprint(&self, settings: PresetSettings) -> CatalogFingerprint {
         let mut bats = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&self.install_dir) {
             for entry in rd.flatten() {
@@ -68,13 +68,10 @@ impl LocalStrategyCatalog {
             }
         }
         bats.sort_by(|a, b| a.path.cmp(&b.path));
-        CatalogFingerprint {
-            game_filter: gf,
-            bats,
-        }
+        CatalogFingerprint { settings, bats }
     }
 
-    fn scan_uncached(&self, gf: GameFilterMode) -> Vec<Strategy> {
+    fn scan_uncached(&self, settings: &PresetSettings) -> Vec<Strategy> {
         let mut out = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&self.install_dir) {
             for entry in rd.flatten() {
@@ -84,7 +81,8 @@ impl LocalStrategyCatalog {
                     .map(|e| e.eq_ignore_ascii_case("bat"))
                     .unwrap_or(false)
                 {
-                    if let Some(s) = batparse::strategy_from_bat(&path, &self.install_dir, gf) {
+                    if let Some(s) = batparse::strategy_from_bat(&path, &self.install_dir, settings)
+                    {
                         out.push(s);
                     }
                 }
@@ -111,8 +109,10 @@ impl LocalStrategyCatalog {
     fn scan(&self) -> Vec<Strategy> {
         // Re-read game filter state before fingerprinting so toggles invalidate
         // cached args and take effect on the next start.
-        let gf = batparse::read_game_filter(&self.install_dir);
-        let fingerprint = self.fingerprint(gf);
+        let Some(settings) = PresetSettings::read(&self.install_dir) else {
+            return Vec::new();
+        };
+        let fingerprint = self.fingerprint(settings);
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(cached) = cache.as_ref() {
             if cached.fingerprint == fingerprint {
@@ -120,7 +120,7 @@ impl LocalStrategyCatalog {
             }
         }
 
-        let strategies = self.scan_uncached(gf);
+        let strategies = self.scan_uncached(&fingerprint.settings);
         *cache = Some(CachedScan {
             fingerprint,
             strategies: strategies.clone(),

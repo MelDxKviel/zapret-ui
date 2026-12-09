@@ -21,6 +21,7 @@ fn make_fixture() -> TempDir {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
 
+    std::fs::write(dir.join("winws.exe"), b"stub").unwrap();
     let winws = |name: &str| {
         format!(
             "@echo off\r\nset \"BIN=%~dp0bin\\\"\r\nset \"LISTS=%~dp0lists\\\"\r\n\
@@ -89,4 +90,65 @@ fn empty_dir_yields_no_strategies() {
         catalog.all().is_empty(),
         "empty install dir should have no strategies"
     );
+}
+
+#[test]
+fn discovers_flowseal_v2_presets_and_expands_tuning_without_running_them() {
+    let tmp = make_fixture();
+    let dir = tmp.path();
+    std::fs::create_dir(dir.join("bin")).unwrap();
+    std::fs::create_dir(dir.join("utils")).unwrap();
+    std::fs::write(dir.join("bin/winws2.exe"), b"stub").unwrap();
+    std::fs::write(
+        dir.join("service.bat"),
+        r#"
+:youtube_ws_status
+set "YoutubeWSOptions="
+set "YoutubeWSProfile="
+if not exist "%YoutubeWSFile%" set "YoutubeWSRequestedMode=ws-disorder"
+call :youtube_ws_mode disabled
+call :youtube_ws_mode ws-disorder "--lua-desync=example"
+set "YoutubeWSOptions=--lua-init=@"..\lua\extra.lua""
+set "YoutubeWSProfile=--name="WS profile" %YoutubeWSActions% --new"
+:youtube_ws_mode
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("general.bat"),
+        r#"
+start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=443,%GameFilterTCP% %YoutubeWSOptions% ^
+
+--lua-init=@"%LUA%example.lua" ^
+%YoutubeWSProfile% ^
+--name="Last profile" --filter-udp=%GameFilterUDP%
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("utils/game_filter.enabled"),
+        "mode=tcp\ntcp=1024-1934,1936-65535\nudp=65536\n",
+    )
+    .unwrap();
+
+    let catalog = LocalStrategyCatalog::new(dir.to_path_buf());
+    let entries = catalog.all();
+    assert_eq!(entries.len(), 1, "an old winws.exe preset must be excluded");
+    let args = &entries[0].winws_args;
+    assert_eq!(args[0], "--wf-tcp-out=443,1024-1934,1936-65535");
+    assert!(args
+        .iter()
+        .any(|arg| arg == r"--lua-init=@..\lua\extra.lua"));
+    assert!(args
+        .iter()
+        .any(|arg| arg == &format!("--lua-init=@{}\\lua\\example.lua", dir.display())));
+    assert!(args.iter().any(|arg| arg == "--name=WS profile"));
+    assert_eq!(args.last().unwrap(), "--filter-udp=12");
+
+    std::fs::write(dir.join("utils/youtube_ws.enabled"), "mode=disabled\n").unwrap();
+    let args = catalog.by_id("general").unwrap().winws_args;
+    assert!(!args
+        .iter()
+        .any(|arg| arg.contains("WS profile") || arg.contains("extra.lua")));
+    assert!(args.iter().any(|arg| arg == "--name=Last profile"));
 }

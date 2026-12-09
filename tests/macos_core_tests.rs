@@ -220,7 +220,6 @@ async fn declining_authorization_aborts_test_and_auto_engage_without_more_prompt
     let candidates = || {
         (0..3)
             .map(|i| Strategy {
-                engine: Default::default(),
                 id: format!("general-alt{i}"),
                 display_name: "test".into(),
                 category: Category::Mixed,

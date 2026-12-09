@@ -1,6 +1,7 @@
-use crate::contracts::{EngineKind, RunningMode, Strategy};
-use crate::ports::{ServiceCtl, StrategyCatalog};
+use crate::contracts::{RunningMode, Strategy};
+use crate::ports::ServiceCtl;
 use crate::zapret::elevation::check_elevation;
+use anyhow::Context;
 use sha2::{Digest, Sha256};
 use std::ffi::{c_void, OsStr, OsString};
 use std::io::Read;
@@ -277,28 +278,29 @@ pub(crate) fn service_belongs_to_dirs(
     }
 }
 
-pub(crate) fn service_engine(
+pub(crate) fn service_executable(
     service_name: &str,
     service: &windows_service::service::Service,
-) -> anyhow::Result<Option<EngineKind>> {
-    let image = match service_image_path_from_registry(service_name) {
-        Some(image) => image,
-        None => service
-            .query_config()
-            .map_err(|e| svc_err("QueryServiceConfig(engine)", e))?
-            .executable_path
-            .into_os_string(),
-    };
-    Ok(extract_exe_from_image_path(&image)
-        .and_then(|exe| {
-            exe.file_name()
-                .map(|name| name.to_string_lossy().to_lowercase())
-        })
-        .and_then(|name| match name.as_str() {
-            "winws.exe" => Some(EngineKind::Zapret1),
-            "winws2.exe" => Some(EngineKind::Zapret2),
-            _ => None,
-        }))
+) -> anyhow::Result<PathBuf> {
+    if let Some(image) = service_image_path_from_registry(service_name) {
+        return extract_exe_from_image_path(&image).context("Invalid service image path");
+    }
+    Ok(service
+        .query_config()
+        .map_err(|e| svc_err("QueryServiceConfig(image)", e))?
+        .executable_path)
+}
+
+pub(crate) fn core_dir_for_image(image: &Path) -> Option<&Path> {
+    let parent = image.parent()?;
+    if parent
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("bin"))
+    {
+        parent.parent()
+    } else {
+        Some(parent)
+    }
 }
 
 fn service_ownership_error(name: &str) -> anyhow::Error {
@@ -313,12 +315,11 @@ fn strategy_from_bat_content(
     stem: &str,
     content: &str,
     install_dir: &Path,
-    gf: crate::contracts::GameFilterMode,
+    settings: &crate::zapret::batparse::PresetSettings,
 ) -> Option<Strategy> {
-    let args = crate::zapret::batparse::parse_winws_args(content, install_dir, gf)?;
+    let args = crate::zapret::batparse::parse_winws_args(content, install_dir, settings)?;
     let lists = crate::zapret::batparse::referenced_lists(&args);
     Some(Strategy {
-        engine: EngineKind::Zapret1,
         id: stem.to_string(),
         display_name: stem.to_string(),
         category: crate::zapret::batparse::category_for(stem),
@@ -489,18 +490,12 @@ fn remove_dir_all_recovering(path: &Path, ctx: &str) -> anyhow::Result<()> {
     }
 }
 
-fn service_work_root(dst: &Path, engine: EngineKind) -> anyhow::Result<PathBuf> {
-    if engine == EngineKind::Zapret2 {
-        crate::zapret::zapret2::installer::work_dir_for_install(dst)
-    } else {
-        dst.parent()
-            .map(Path::to_path_buf)
-            .ok_or_else(|| anyhow::anyhow!("Service install dir {:?} has no parent", dst))
-    }
+fn service_work_root(dst: &Path) -> PathBuf {
+    dst.with_file_name("zapret-work")
 }
 
-fn staging_dir_for(dst: &Path, engine: EngineKind) -> anyhow::Result<PathBuf> {
-    let parent = service_work_root(dst, engine)?;
+fn staging_dir_for(dst: &Path) -> anyhow::Result<PathBuf> {
+    let parent = service_work_root(dst);
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -508,16 +503,49 @@ fn staging_dir_for(dst: &Path, engine: EngineKind) -> anyhow::Result<PathBuf> {
     Ok(parent.join(format!("zapret.stage.{}.{}", std::process::id(), stamp)))
 }
 
-fn validate_zapret2_service_paths(source: &Path, dst: &Path) -> anyhow::Result<PathBuf> {
-    let root = service_work_root(dst, EngineKind::Zapret2)?;
+/// Check existing path components before creating, copying or renaming service files.
+fn validate_plain_directory_path(path: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir)),
+        "Protected path contains parent traversal: {}",
+        path.display()
+    );
+    for component in std::path::absolute(path)?.ancestors() {
+        match std::fs::symlink_metadata(component) {
+            Ok(meta) if !meta.is_dir() || is_reparse_point(&meta) => {
+                anyhow::bail!(
+                    "Directory is a file, link or junction: {}",
+                    component.display()
+                );
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Cannot inspect {}", component.display()))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & 0x400 != 0
+}
+
+fn validate_service_paths(source: &Path, dst: &Path) -> anyhow::Result<PathBuf> {
+    let root = service_work_root(dst);
     for path in [source, dst, root.as_path()] {
-        crate::zapret::zapret2::installer::validate_plain_directory_path(path)?;
+        validate_plain_directory_path(path)?;
     }
     let source = std::path::absolute(source)?;
     for protected in [dst, root.as_path()] {
         let protected = std::path::absolute(protected)?;
         if is_under_dir_ci(&source, &protected) || is_under_dir_ci(&protected, &source) {
-            anyhow::bail!("zapret2 service source must be separate from its protected installation and work directories");
+            anyhow::bail!("Service source must be separate from its protected installation and work directories");
         }
     }
     Ok(root)
@@ -525,9 +553,9 @@ fn validate_zapret2_service_paths(source: &Path, dst: &Path) -> anyhow::Result<P
 
 fn reject_service_work_links(path: &Path) -> anyhow::Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
-    if crate::zapret::zapret2::is_link(&meta) {
+    if is_reparse_point(&meta) {
         anyhow::bail!(
-            "Protected zapret2 work directory must not contain links or junctions: {}",
+            "Protected service work directory must not contain links or junctions: {}",
             path.display()
         );
     }
@@ -557,7 +585,7 @@ fn protected_app_root_for(dst: &Path) -> anyhow::Result<&Path> {
 /// Replace permissions on this directory only. In particular, securing the
 /// application parent must not recursively change existing engine directories.
 fn lock_down_service_root(dir: &Path, inherit_children: bool) -> anyhow::Result<()> {
-    crate::zapret::zapret2::installer::validate_plain_directory_path(dir)?;
+    validate_plain_directory_path(dir)?;
     run_icacls(
         dir,
         &["/setowner", "*S-1-5-32-544", "/Q"],
@@ -587,7 +615,7 @@ fn lock_down_service_root(dir: &Path, inherit_children: bool) -> anyhow::Result<
         &["/grant:r", grants[0], grants[1], grants[2], "/Q"],
         "Granting restricted protected service directory permissions",
     )?;
-    crate::zapret::zapret2::installer::validate_plain_directory_path(dir)
+    validate_plain_directory_path(dir)
 }
 
 fn lock_down_service_dir(dir: &Path) -> anyhow::Result<()> {
@@ -659,18 +687,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> anyhow::Result<()> {
 /// elevation). This closes the privilege-escalation hole where a `LocalSystem`
 /// service ran `winws.exe` out of a user-writable `%APPDATA%` directory.
 pub fn prepare_protected_dir(user_install_dir: &Path) -> anyhow::Result<ProtectedDir> {
-    prepare_protected_dir_for_engine(user_install_dir, EngineKind::Zapret1)
-}
-
-fn prepare_protected_dir_for_engine(
-    user_install_dir: &Path,
-    engine: EngineKind,
-) -> anyhow::Result<ProtectedDir> {
-    let dst = crate::zapret::paths::service_install_dir_for_engine(engine);
-    let mut protected = stage_protected_dir(user_install_dir, engine)?;
-    if let Err(error) = promote_service_dir(&protected.path, &dst, engine, |from, to| {
-        std::fs::rename(from, to)
-    }) {
+    let dst = crate::zapret::paths::service_install_dir();
+    let mut protected = stage_protected_dir(user_install_dir)?;
+    if let Err(error) =
+        promote_service_dir(&protected.path, &dst, |from, to| std::fs::rename(from, to))
+    {
         let _ =
             remove_dir_all_recovering(&protected.path, "Cleaning unpromoted service staging dir");
         return Err(error);
@@ -680,14 +701,11 @@ fn prepare_protected_dir_for_engine(
 }
 
 /// Copy, hash and lock the replacement before stopping any working service.
-fn stage_protected_dir(
-    user_install_dir: &Path,
-    engine: EngineKind,
-) -> anyhow::Result<ProtectedDir> {
-    let dst = crate::zapret::paths::service_install_dir_for_engine(engine);
-    let stage = staging_dir_for(&dst, engine)?;
-    if engine == EngineKind::Zapret2 {
-        let work_root = validate_zapret2_service_paths(user_install_dir, &dst)?;
+fn stage_protected_dir(user_install_dir: &Path) -> anyhow::Result<ProtectedDir> {
+    let dst = crate::zapret::paths::service_install_dir();
+    let stage = staging_dir_for(&dst)?;
+    {
+        let work_root = validate_service_paths(user_install_dir, &dst)?;
         // A writable parent permits DELETE_CHILD even when a child's DACL is
         // restrictive. Protect only our app directory, never ProgramData itself
         // or the existing engine subtrees, before creating the new work root.
@@ -695,7 +713,7 @@ fn stage_protected_dir(
         std::fs::create_dir_all(app_root)?;
         lock_down_service_root(app_root, false)?;
         std::fs::create_dir_all(&work_root)?;
-        crate::zapret::zapret2::installer::validate_plain_directory_path(&work_root)?;
+        validate_plain_directory_path(&work_root)?;
         reject_service_work_links(&work_root)?;
         // This predictable directory may have been created by an ordinary
         // user. Remove that owner's implicit WRITE_DAC and unrelated explicit
@@ -704,7 +722,7 @@ fn stage_protected_dir(
         // Protect the persistent work root before any replacement bytes exist.
         // Every new staging directory inherits the same admin-only write ACL.
         lock_down_service_root(&work_root, true)?;
-        crate::zapret::zapret2::installer::validate_plain_directory_path(&work_root)?;
+        validate_plain_directory_path(&work_root)?;
         reject_service_work_links(&work_root)?;
     }
 
@@ -757,10 +775,9 @@ fn stage_protected_dir(
 fn promote_service_dir(
     stage: &Path,
     dst: &Path,
-    engine: EngineKind,
     rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> anyhow::Result<()> {
-    let backup = promote_service_dir_retaining(stage, dst, engine, rename)?;
+    let backup = promote_service_dir_retaining(stage, dst, rename)?;
     cleanup_service_backup(backup.as_deref());
     Ok(())
 }
@@ -768,20 +785,17 @@ fn promote_service_dir(
 fn promote_service_dir_retaining(
     stage: &Path,
     dst: &Path,
-    engine: EngineKind,
     mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> anyhow::Result<Option<PathBuf>> {
-    let root = service_work_root(dst, engine)?;
-    if engine == EngineKind::Zapret2 {
-        crate::zapret::zapret2::installer::validate_plain_directory_path(&root)?;
-        crate::zapret::zapret2::installer::validate_plain_directory_path(dst)?;
-        crate::zapret::zapret2::installer::validate_plain_directory_path(stage)?;
+    let root = service_work_root(dst);
+    {
+        validate_plain_directory_path(&root)?;
+        validate_plain_directory_path(dst)?;
+        validate_plain_directory_path(stage)?;
         if !is_under_dir_ci(&std::path::absolute(stage)?, &std::path::absolute(&root)?)
             || path_ci(&std::path::absolute(stage)?) == path_ci(&std::path::absolute(&root)?)
         {
-            anyhow::bail!(
-                "zapret2 service staging must remain inside its dedicated work directory"
-            );
+            anyhow::bail!("Service staging must remain inside its dedicated work directory");
         }
     }
     let backup = root.join(format!(
@@ -1049,10 +1063,10 @@ fn resolve_protected_strategy(
     protected: &Path,
     snapshot: &[FileDigest],
     strategy_id: &str,
-    gf: crate::contracts::GameFilterMode,
+    settings: &crate::zapret::batparse::PresetSettings,
 ) -> anyhow::Result<Strategy> {
     let bat_path = protected.join(format!("{strategy_id}.bat"));
-    if let Some(s) = crate::zapret::batparse::strategy_from_bat(&bat_path, protected, gf) {
+    if let Some(s) = crate::zapret::batparse::strategy_from_bat(&bat_path, protected, settings) {
         return Ok(s);
     }
 
@@ -1070,7 +1084,9 @@ fn resolve_protected_strategy(
                 && hash_bytes(&source_bytes).eq_ignore_ascii_case(&expected.sha256)
             {
                 let content = String::from_utf8_lossy(&source_bytes);
-                if let Some(s) = strategy_from_bat_content(strategy_id, &content, protected, gf) {
+                if let Some(s) =
+                    strategy_from_bat_content(strategy_id, &content, protected, settings)
+                {
                     tracing::warn!(
                         "Resolved service strategy {} from source .bat after verifying it matches the staged snapshot",
                         strategy_id
@@ -1123,36 +1139,28 @@ fn resolve_protected_strategy(
 pub async fn install_service_protected(
     user_install_dir: &Path,
     strategy_id: &str,
+    start_now: bool,
 ) -> anyhow::Result<()> {
-    let engine = if strategy_id.starts_with("zapret2:") {
-        EngineKind::Zapret2
-    } else {
-        EngineKind::Zapret1
-    };
-    install_service_protected_for_engine(user_install_dir, strategy_id, engine).await
-}
-
-pub async fn install_service_protected_for_engine(
-    user_install_dir: &Path,
-    strategy_id: &str,
-    engine: EngineKind,
-) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !strategy_id.is_empty()
+            && !strategy_id.contains(['/', '\\', ':'])
+            && !matches!(strategy_id, "." | ".."),
+        "Invalid Flowseal preset name"
+    );
     check_elevation()?;
     // Fail before tearing down a working prior service if the machine-wide
     // prerequisite cannot be applied. The later install/start calls are cheap
     // no-ops after this succeeds because the preflight is process-cached.
-    if engine == EngineKind::Zapret1 {
-        crate::zapret::tcp::ensure_tcp_timestamps_enabled().await?;
-    }
+    crate::zapret::tcp::ensure_tcp_timestamps_enabled().await?;
     let owned_dirs = [
         user_install_dir.to_path_buf(),
         crate::zapret::paths::service_install_dir(),
-        crate::zapret::paths::service_install_dir_for_engine(EngineKind::Zapret2),
+        crate::zapret::paths::legacy_beta_service_dir(),
     ];
     // Validate both ownership and replacement files before deleting anything.
     snapshot_prior_service(&owned_dirs)?;
-    let mut protected = stage_protected_dir(user_install_dir, engine)?;
-    let staged_result = resolve_service_strategy(user_install_dir, &protected, strategy_id, engine)
+    let mut protected = stage_protected_dir(user_install_dir)?;
+    let staged_result = resolve_service_strategy(user_install_dir, &protected, strategy_id)
         .and_then(|strategy| {
             std::fs::write(protected.path.join(".zapret-ui-strategy"), &strategy.id)?;
             Ok(())
@@ -1179,33 +1187,33 @@ pub async fn install_service_protected_for_engine(
         }
         return Err(error);
     }
-    let destination = crate::zapret::paths::service_install_dir_for_engine(engine);
-    let backup =
-        match promote_service_dir_retaining(&protected.path, &destination, engine, |from, to| {
-            std::fs::rename(from, to)
-        }) {
-            Ok(backup) => backup,
-            Err(error) => {
-                let _ = remove_dir_all_recovering(
-                    &protected.path,
-                    "Cleaning unpromoted service staging dir",
-                );
-                if let Some(previous) = &previous {
-                    if let Err(restore) = restore_prior_service(previous, &owned_dirs) {
-                        anyhow::bail!(
-                            "{error:#}; previous service could not be restored: {restore:#}"
-                        );
-                    }
+    let destination = crate::zapret::paths::service_install_dir();
+    let backup = match promote_service_dir_retaining(&protected.path, &destination, |from, to| {
+        std::fs::rename(from, to)
+    }) {
+        Ok(backup) => backup,
+        Err(error) => {
+            let _ = remove_dir_all_recovering(
+                &protected.path,
+                "Cleaning unpromoted service staging dir",
+            );
+            if let Some(previous) = &previous {
+                if let Err(restore) = restore_prior_service(previous, &owned_dirs) {
+                    anyhow::bail!("{error:#}; previous service could not be restored: {restore:#}");
                 }
-                return Err(error);
             }
-        };
+            return Err(error);
+        }
+    };
     protected.path = destination.clone();
     let install = async {
-        let strategy = resolve_service_strategy(user_install_dir, &protected, strategy_id, engine)?;
-        let ctl = WindowsServiceCtl::new_for_engine(destination.clone(), engine);
+        let strategy = resolve_service_strategy(user_install_dir, &protected, strategy_id)?;
+        let ctl = WindowsServiceCtl::new(destination.clone());
         ctl.install(&strategy).await?;
-        ctl.start().await
+        if start_now {
+            ctl.start().await?;
+        }
+        Ok(())
     }
     .await;
     if let Err(error) = install {
@@ -1231,41 +1239,54 @@ fn resolve_service_strategy(
     user_install_dir: &Path,
     protected: &ProtectedDir,
     strategy_id: &str,
-    engine: EngineKind,
 ) -> anyhow::Result<Strategy> {
-    let strategy = if engine == EngineKind::Zapret2 {
-        crate::zapret::zapret2::catalog::Zapret2Catalog::new(protected.path.clone())
-            .by_id(strategy_id)
-            .ok_or_else(|| anyhow::anyhow!("Zapret2 strategy {strategy_id:?} could not be resolved from the protected snapshot"))?
-    } else {
-        let gf = crate::zapret::batparse::read_game_filter(&protected.path);
-        resolve_protected_strategy(
-            user_install_dir,
-            &protected.path,
-            &protected.snapshot,
-            strategy_id,
-            gf,
-        )?
-    };
+    let settings = crate::zapret::batparse::PresetSettings::read(&protected.path)
+        .context("Flowseal core executable is missing from the protected copy")?;
+    let strategy = resolve_protected_strategy(
+        user_install_dir,
+        &protected.path,
+        &protected.snapshot,
+        strategy_id,
+        &settings,
+    )?;
+    if settings.executable == crate::zapret::batparse::WINWS2 {
+        validate_service_lua(&protected.path, &strategy.winws_args)?;
+    }
     Ok(strategy)
+}
+
+fn validate_service_lua(root: &Path, args: &[String]) -> anyhow::Result<()> {
+    let root = root.canonicalize()?;
+    for arg in args
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("--lua-init="))
+    {
+        let script = arg
+            .strip_prefix('@')
+            .context("Service Lua initialization must use a file in the protected core")?;
+        let path = root
+            .join("bin")
+            .join(script)
+            .canonicalize()
+            .with_context(|| format!("Cannot resolve service Lua file {script:?}"))?;
+        anyhow::ensure!(
+            path.is_file() && is_under_dir_ci(&path, &root),
+            "Service Lua file must be inside the protected core: {script}"
+        );
+    }
+    Ok(())
 }
 
 pub struct WindowsServiceCtl {
     install_dir: PathBuf,
-    engine: EngineKind,
     additional_owned_dirs: Vec<PathBuf>,
     service_name: String,
 }
 
 impl WindowsServiceCtl {
     pub fn new(install_dir: PathBuf) -> Self {
-        Self::new_for_engine(install_dir, EngineKind::Zapret1)
-    }
-
-    pub fn new_for_engine(install_dir: PathBuf, engine: EngineKind) -> Self {
         Self {
             install_dir,
-            engine,
             additional_owned_dirs: Vec::new(),
             service_name: "zapret".to_string(),
         }
@@ -1282,14 +1303,14 @@ impl WindowsServiceCtl {
     }
 
     fn get_winws_path(&self) -> PathBuf {
-        crate::zapret::paths::engine_executable(&self.install_dir, self.engine)
+        crate::zapret::paths::core_executable(&self.install_dir)
     }
 
     fn owned_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = vec![
             self.install_dir.clone(),
             crate::zapret::paths::service_install_dir(),
-            crate::zapret::paths::service_install_dir_for_engine(EngineKind::Zapret2),
+            crate::zapret::paths::legacy_beta_service_dir(),
         ];
         dirs.extend(self.additional_owned_dirs.iter().cloned());
         dirs
@@ -1297,7 +1318,7 @@ impl WindowsServiceCtl {
 
     /// Read the registered image before the asynchronous prerequisite. SCM
     /// handles are deliberately scoped here: ServiceManager is not Send.
-    fn engine_before_start(&self) -> anyhow::Result<EngineKind> {
+    fn check_before_start(&self) -> anyhow::Result<()> {
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
             .map_err(|e| svc_err("OpenSCManager(start preflight)", e))?;
         let service = open_service_with_repair(
@@ -1319,8 +1340,7 @@ impl WindowsServiceCtl {
         {
             crate::zapret::process::ensure_no_interceptor()?;
         }
-        service_engine(&self.service_name, &service)?
-            .ok_or_else(|| service_ownership_error(&self.service_name))
+        Ok(())
     }
 }
 
@@ -1521,30 +1541,17 @@ fn wait_for_deletion(
 #[async_trait::async_trait]
 impl ServiceCtl for WindowsServiceCtl {
     async fn install_protected(&self, strategy: &Strategy) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            strategy.engine == self.engine,
-            "Strategy belongs to a different engine"
-        );
-        install_service_protected_for_engine(&self.install_dir, &strategy.id, self.engine).await
+        install_service_protected(&self.install_dir, &strategy.id, true).await
+    }
+    async fn reinstall_stopped(&self, strategy: &Strategy) -> anyhow::Result<()> {
+        install_service_protected(&self.install_dir, &strategy.id, false).await
     }
     async fn install(&self, strategy: &Strategy) -> anyhow::Result<()> {
         check_elevation()?;
-        anyhow::ensure!(
-            strategy.engine == self.engine,
-            "Strategy belongs to a different engine"
-        );
-        // Mirrors service.bat's `:tcp_enable`, which upstream runs before
-        // creating the zapret service.
-        if self.engine == EngineKind::Zapret1 {
-            crate::zapret::tcp::ensure_tcp_timestamps_enabled().await?;
-        }
-
         let winws_path = self.get_winws_path();
         if !winws_path.is_file() {
             return Err(anyhow::anyhow!(
-                "{} not found at {:?}",
-                crate::zapret::paths::engine_executable_name(self.engine),
-                winws_path
+                "Core executable not found at {winws_path:?}"
             ));
         }
 
@@ -1584,16 +1591,18 @@ impl ServiceCtl for WindowsServiceCtl {
         }
 
         // Prepare the launch arguments.
-        let launch_arguments: Vec<OsString> = strategy
-            .winws_args
-            .iter()
-            .map(|s| OsString::from(s.as_str()))
-            .collect();
+        let mut launch_arguments = Vec::with_capacity(strategy.winws_args.len() + 1);
+        if winws_path
+            .file_name()
+            .is_some_and(|name| name == crate::zapret::batparse::WINWS2)
+        {
+            // The Lua blob loader resolves files from the executable directory.
+            launch_arguments.push("--chdir".into());
+        }
+        launch_arguments.extend(strategy.winws_args.iter().map(OsString::from));
 
         // Ensure user list files exist so the service's winws.exe can start.
-        if self.engine == EngineKind::Zapret1 {
-            crate::zapret::batparse::ensure_user_lists(&self.install_dir)?;
-        }
+        crate::zapret::batparse::ensure_user_lists(&self.install_dir)?;
 
         // Create the ServiceInfo structure.
         let service_info = ServiceInfo {
@@ -1677,9 +1686,8 @@ impl ServiceCtl for WindowsServiceCtl {
 
     async fn start(&self) -> anyhow::Result<()> {
         check_elevation()?;
-        if self.engine_before_start()? == EngineKind::Zapret1 {
-            crate::zapret::tcp::ensure_tcp_timestamps_enabled().await?;
-        }
+        self.check_before_start()?;
+        crate::zapret::tcp::ensure_tcp_timestamps_enabled().await?;
 
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
             .map_err(|e| svc_err("OpenSCManager(start)", e))?;
@@ -1760,7 +1768,7 @@ impl ServiceCtl for WindowsServiceCtl {
                         ServiceExitCode::ServiceSpecific(c) => c,
                     };
                     return Err(anyhow::anyhow!(
-                        "The zapret service started but winws.exe exited immediately \
+                        "The zapret service started but the core exited immediately \
                          (exit code {code}). This usually means another bypass is already \
                          using the WinDivert driver (stop any running bypass first), or the \
                          selected strategy's arguments are invalid."
@@ -1857,7 +1865,7 @@ impl ServiceCtl for WindowsServiceCtl {
         service_belongs_to_dirs(&self.service_name, &service, &owned_dirs).unwrap_or(false)
     }
 
-    async fn installed_engine(&self) -> Option<EngineKind> {
+    async fn registered_strategy(&self) -> Option<String> {
         let manager =
             ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
         let service = manager
@@ -1866,7 +1874,43 @@ impl ServiceCtl for WindowsServiceCtl {
         if !service_belongs_to_dirs(&self.service_name, &service, &self.owned_dirs()).ok()? {
             return None;
         }
-        service_engine(&self.service_name, &service).ok().flatten()
+        let image = service_executable(&self.service_name, &service).ok()?;
+        let strategy =
+            std::fs::read_to_string(core_dir_for_image(&image)?.join(".zapret-ui-strategy"))
+                .ok()?;
+        Some(strategy.trim().into())
+    }
+
+    async fn needs_reinstall(&self) -> bool {
+        let Ok(manager) =
+            ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        else {
+            return false;
+        };
+        let Ok(service) = manager.open_service(&self.service_name, ServiceAccess::QUERY_CONFIG)
+        else {
+            return false;
+        };
+        if !service_belongs_to_dirs(&self.service_name, &service, &self.owned_dirs())
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        let Ok(image) = service_executable(&self.service_name, &service) else {
+            return false;
+        };
+        let core = self.get_winws_path();
+        if !core.is_file() {
+            return core_dir_for_image(&image).is_some_and(|dir| {
+                path_ci(dir) == path_ci(&crate::zapret::paths::legacy_beta_service_dir())
+            });
+        }
+        let expected =
+            crate::zapret::paths::core_executable(&crate::zapret::paths::service_install_dir());
+        let version = |dir: &Path| std::fs::read_to_string(dir.join("version.txt")).ok();
+        path_ci(&image) != path_ci(&expected)
+            || image.file_name() != core.file_name()
+            || core_dir_for_image(&image).and_then(version) != version(&self.install_dir)
     }
 }
 
@@ -1877,18 +1921,17 @@ mod tests {
     #[test]
     fn rollback_preserves_exact_previous_protected_files_until_start_succeeds() {
         let root = tempfile::tempdir().unwrap();
-        let destination = root.path().join("zapret2");
-        let stage = staging_dir_for(&destination, EngineKind::Zapret2).unwrap();
+        let destination = root.path().join("zapret");
+        let stage = staging_dir_for(&destination).unwrap();
         std::fs::create_dir_all(&destination).unwrap();
         std::fs::create_dir_all(&stage).unwrap();
         std::fs::write(destination.join("winws2.exe"), "previous executable").unwrap();
         std::fs::write(destination.join(".zapret-ui-strategy"), "zapret2:previous").unwrap();
         std::fs::write(stage.join("winws2.exe"), "rejected executable").unwrap();
-        let backup =
-            promote_service_dir_retaining(&stage, &destination, EngineKind::Zapret2, |from, to| {
-                std::fs::rename(from, to)
-            })
-            .unwrap();
+        let backup = promote_service_dir_retaining(&stage, &destination, |from, to| {
+            std::fs::rename(from, to)
+        })
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(backup.as_ref().unwrap().join("winws2.exe")).unwrap(),
             "previous executable"
@@ -1906,33 +1949,6 @@ mod tests {
     }
 
     #[test]
-    fn only_zapret2_service_files_use_the_dedicated_work_root() {
-        let parent = Path::new(r"C:\ProgramData\zapret-ui");
-        let first = parent.join("zapret");
-        let second = parent.join("zapret2");
-        assert_eq!(
-            service_work_root(&first, EngineKind::Zapret1).unwrap(),
-            parent
-        );
-        assert_eq!(
-            service_work_root(&second, EngineKind::Zapret2).unwrap(),
-            parent.join("zapret2-work")
-        );
-        assert_eq!(
-            staging_dir_for(&first, EngineKind::Zapret1)
-                .unwrap()
-                .parent(),
-            Some(parent)
-        );
-        assert_eq!(
-            staging_dir_for(&second, EngineKind::Zapret2)
-                .unwrap()
-                .parent(),
-            Some(parent.join("zapret2-work").as_path())
-        );
-    }
-
-    #[test]
     fn protected_parent_is_the_app_directory_never_program_data() {
         let dst = Path::new(r"C:\ProgramData\zapret-ui\zapret2");
         assert_eq!(
@@ -1945,10 +1961,10 @@ mod tests {
     }
 
     #[test]
-    fn zapret2_service_refuses_source_overlapping_protected_work() {
+    fn service_refuses_source_overlapping_protected_work() {
         let parent = tempfile::tempdir().unwrap();
-        let dst = parent.path().join("zapret2");
-        let work = service_work_root(&dst, EngineKind::Zapret2).unwrap();
+        let dst = parent.path().join("zapret");
+        let work = service_work_root(&dst);
         for source in [
             parent.path().to_path_buf(),
             dst.clone(),
@@ -1957,17 +1973,33 @@ mod tests {
             work.join("stage"),
         ] {
             assert!(
-                validate_zapret2_service_paths(&source, &dst).is_err(),
+                validate_service_paths(&source, &dst).is_err(),
                 "{}",
                 source.display()
             );
         }
         assert_eq!(
-            validate_zapret2_service_paths(&parent.path().join("user-core"), &dst).unwrap(),
+            validate_service_paths(&parent.path().join("user-core"), &dst).unwrap(),
             work
         );
         std::fs::write(&work, "not a directory").unwrap();
-        assert!(validate_zapret2_service_paths(&parent.path().join("user-core"), &dst).is_err());
+        assert!(validate_service_paths(&parent.path().join("user-core"), &dst).is_err());
+    }
+
+    #[test]
+    fn service_lua_initialization_stays_in_the_protected_bundle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("protected copy");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(root.join("lua")).unwrap();
+        std::fs::write(root.join("lua/core.lua"), "-- fixture").unwrap();
+        let outside = tmp.path().join("outside.lua");
+        std::fs::write(&outside, "-- fixture").unwrap();
+        let args = vec![r"--lua-init=@..\lua\core.lua".into()];
+        validate_service_lua(&root, &args).unwrap();
+        assert!(
+            validate_service_lua(&root, &[format!("--lua-init=@{}", outside.display())]).is_err()
+        );
     }
 
     #[test]
@@ -2069,12 +2101,12 @@ mod protected_promotion_tests {
     fn failed_promotion_restores_the_previous_service_files() {
         let root = tempfile::tempdir().unwrap();
         let dst = root.path().join("zapret");
-        let stage = root.path().join("stage");
+        let stage = staging_dir_for(&dst).unwrap();
         std::fs::create_dir(&dst).unwrap();
-        std::fs::create_dir(&stage).unwrap();
+        std::fs::create_dir_all(&stage).unwrap();
         std::fs::write(dst.join("winws.exe"), "old").unwrap();
         std::fs::write(stage.join("winws.exe"), "new").unwrap();
-        let result = promote_service_dir(&stage, &dst, EngineKind::Zapret1, |from, to| {
+        let result = promote_service_dir(&stage, &dst, |from, to| {
             if from == stage {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
@@ -2100,20 +2132,20 @@ mod protected_promotion_tests {
     fn successful_promotion_replaces_files_and_removes_backup() {
         let root = tempfile::tempdir().unwrap();
         let dst = root.path().join("zapret");
-        let stage = root.path().join("stage");
+        let stage = staging_dir_for(&dst).unwrap();
         std::fs::create_dir(&dst).unwrap();
-        std::fs::create_dir(&stage).unwrap();
+        std::fs::create_dir_all(&stage).unwrap();
         std::fs::write(dst.join("winws.exe"), "old").unwrap();
         std::fs::write(stage.join("winws.exe"), "new").unwrap();
-        promote_service_dir(&stage, &dst, EngineKind::Zapret1, |from, to| {
-            std::fs::rename(from, to)
-        })
-        .unwrap();
+        promote_service_dir(&stage, &dst, |from, to| std::fs::rename(from, to)).unwrap();
         assert_eq!(
             std::fs::read_to_string(dst.join("winws.exe")).unwrap(),
             "new"
         );
         assert!(!stage.exists());
-        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        assert!(std::fs::read_dir(service_work_root(&dst))
+            .unwrap()
+            .next()
+            .is_none());
     }
 }

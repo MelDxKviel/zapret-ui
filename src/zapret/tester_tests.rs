@@ -1,6 +1,6 @@
-//! Deterministic dual-engine tests: no WinDivert, privilege or external network.
+//! Deterministic strategy scan tests: no WinDivert, privilege or external network.
 use super::*;
-use crate::contracts::{Category, EngineKind, RunningMode, RuntimeStatus};
+use crate::contracts::{Category, RunningMode, RuntimeStatus};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
@@ -22,7 +22,7 @@ struct MockRunner(Mutex<MockState>);
 impl Runner for MockRunner {
     async fn start(&self, strategy: &Strategy) -> anyhow::Result<u32> {
         let mut state = self.0.lock().unwrap();
-        assert!(state.active.is_none(), "two engines must never overlap");
+        assert!(state.active.is_none(), "two candidates must never overlap");
         state.events.push(format!("start:{}", strategy.id));
         let count = state.starts.entry(strategy.id.clone()).or_default();
         *count += 1;
@@ -57,21 +57,29 @@ impl Runner for MockRunner {
                 RunningMode::None
             },
             active_strategy: state.active.as_ref().map(|strategy| strategy.id.clone()),
-            active_engine: state.active.as_ref().map(|strategy| strategy.engine),
             ..Default::default()
         }
     }
 }
 
-fn candidate(id: &str, engine: EngineKind) -> Strategy {
+fn candidate(id: &str) -> Strategy {
     Strategy {
-        engine,
         id: id.into(),
         display_name: id.into(),
         category: Category::Mixed,
         description: String::new(),
         winws_args: Vec::new(),
         requires_lists: Vec::new(),
+    }
+}
+
+fn samples_to_results(samples: &[Option<u32>]) -> ProbeResults {
+    ProbeResults {
+        http: samples
+            .iter()
+            .map(|latency| latency.map_or(HttpCheck::Failed, HttpCheck::Reachable))
+            .collect(),
+        ..Default::default()
     }
 }
 
@@ -113,7 +121,7 @@ fn fixture(samples: Samples<'_>) -> (ConnectivityTester, Arc<MockRunner>, tempfi
                 .map(|strategy| strategy.id.clone())
                 .unwrap_or_default();
             state.events.push(format!("probe:{id}"));
-            samples.get(&id).cloned().unwrap_or_else(|| vec![None; 3])
+            samples_to_results(samples.get(&id).map_or(&[None; 3], Vec::as_slice))
         })),
         ..ConnectivityTester::new(runner.clone(), tmp.path().into())
     };
@@ -165,10 +173,7 @@ async fn auto_results_stream_before_the_next_candidate_finishes_and_final_snapsh
     let task = tokio::spawn(async move {
         scanning
             .auto_engage_with_results(
-                vec![
-                    candidate("first", EngineKind::Zapret1),
-                    candidate("second", EngineKind::Zapret1),
-                ],
+                vec![candidate("first"), candidate("second")],
                 Box::new(move |result| sent.send(result).unwrap()),
                 Box::new(|_, _, _| {}),
             )
@@ -208,10 +213,7 @@ async fn cancelling_auto_keeps_only_the_already_streamed_complete_candidates() {
     let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
     let outcome = tester
         .auto_engage_with_results(
-            vec![
-                candidate("first", EngineKind::Zapret1),
-                candidate("second", EngineKind::Zapret1),
-            ],
+            vec![candidate("first"), candidate("second")],
             Box::new(move |result| {
                 sent.send(result).unwrap();
                 cancel.store(true, Ordering::SeqCst);
@@ -233,30 +235,26 @@ async fn cancelling_auto_keeps_only_the_already_streamed_complete_candidates() {
 }
 
 #[tokio::test]
-async fn automatic_scan_tests_both_engines_and_keeps_best_instead_of_first_success() {
+async fn automatic_scan_tests_all_candidates_and_keeps_best_instead_of_first_success() {
     let (tester, runner, _tmp) = fixture(&[
         ("", &[Some(10), None, None]),
         ("first", &[Some(30), Some(40), None]),
-        ("zapret2:best", &[Some(20), Some(25), Some(30)]),
+        ("best", &[Some(20), Some(25), Some(30)]),
     ]);
     let result = tester
         .auto_engage(
-            vec![
-                candidate("first", EngineKind::Zapret1),
-                candidate("zapret2:best", EngineKind::Zapret2),
-            ],
+            vec![candidate("first"), candidate("best")],
             Box::new(|_, _, _| {}),
         )
         .await
         .unwrap();
-    assert!(matches!(result, AutoEngageOutcome::Engaged(id) if id == "zapret2:best"));
+    assert!(matches!(result, AutoEngageOutcome::Engaged(id) if id == "best"));
     let results = tester.last_results();
-    assert_eq!(results[0].engine, EngineKind::Zapret2);
     assert_eq!((results[0].baseline_ok, results[0].improved), (1, 2));
     assert_eq!((results[0].avg_latency_ms, results[0].rank), (25, 1));
     assert_eq!(results[1].id, "first");
     let state = runner.0.lock().unwrap();
-    assert_eq!(state.active.as_ref().unwrap().id, "zapret2:best");
+    assert_eq!(state.active.as_ref().unwrap().id, "best");
     let baseline = state
         .events
         .iter()
@@ -271,7 +269,7 @@ async fn automatic_scan_tests_both_engines_and_keeps_best_instead_of_first_succe
 }
 
 #[tokio::test]
-async fn unchanged_partial_baseline_is_not_mistaken_for_working_bypass() {
+async fn partial_baseline_does_not_disqualify_successful_checks() {
     let (tester, runner, _tmp) = fixture(&[
         ("", &[Some(10), Some(10), None]),
         ("ineffective", &[Some(1), Some(1), None]),
@@ -279,18 +277,18 @@ async fn unchanged_partial_baseline_is_not_mistaken_for_working_bypass() {
     ]);
     let result = tester
         .auto_engage(
-            vec![
-                candidate("ineffective", EngineKind::Zapret1),
-                candidate("trades-endpoints", EngineKind::Zapret2),
-            ],
+            vec![candidate("ineffective"), candidate("trades-endpoints")],
             Box::new(|_, _, _| {}),
         )
         .await
         .unwrap();
-    assert!(matches!(result, AutoEngageOutcome::NoneWorking));
-    assert!(runner.0.lock().unwrap().active.is_none());
+    assert!(matches!(result, AutoEngageOutcome::Engaged(id) if id == "ineffective"));
+    assert_eq!(
+        runner.0.lock().unwrap().active.as_ref().unwrap().id,
+        "ineffective"
+    );
     let results = tester.last_results();
-    assert!(results.iter().all(|result| !result.eligible()));
+    assert!(results.iter().all(StrategyTestResult::eligible));
     let trade = results
         .iter()
         .find(|result| result.id == "trades-endpoints")
@@ -307,10 +305,7 @@ async fn full_baseline_allows_a_nonregressing_strategy_and_retains_tie_priority(
     ]);
     let result = tester
         .auto_engage(
-            vec![
-                candidate("remembered", EngineKind::Zapret2),
-                candidate("other", EngineKind::Zapret1),
-            ],
+            vec![candidate("remembered"), candidate("other")],
             Box::new(|_, _, _| {}),
         )
         .await
@@ -323,7 +318,7 @@ async fn full_baseline_allows_a_nonregressing_strategy_and_retains_tie_priority(
 }
 
 #[tokio::test]
-async fn failed_start_is_cleaned_up_before_testing_the_other_engine() {
+async fn failed_start_is_cleaned_up_before_testing_the_next_candidate() {
     let (tester, runner, _tmp) = fixture(&[("healthy", &[Some(20); 3])]);
     runner
         .0
@@ -333,10 +328,7 @@ async fn failed_start_is_cleaned_up_before_testing_the_other_engine() {
         .insert(("broken".into(), 1));
     let result = tester
         .auto_engage(
-            vec![
-                candidate("broken", EngineKind::Zapret2),
-                candidate("healthy", EngineKind::Zapret1),
-            ],
+            vec![candidate("broken"), candidate("healthy")],
             Box::new(|_, _, _| {}),
         )
         .await
@@ -363,10 +355,7 @@ async fn failed_winner_restart_falls_back_to_next_eligible_candidate() {
         .insert(("best".into(), 2));
     let result = tester
         .auto_engage(
-            vec![
-                candidate("best", EngineKind::Zapret2),
-                candidate("second", EngineKind::Zapret1),
-            ],
+            vec![candidate("best"), candidate("second")],
             Box::new(|_, _, _| {}),
         )
         .await
@@ -379,14 +368,14 @@ async fn failed_winner_restart_falls_back_to_next_eligible_candidate() {
 }
 
 #[tokio::test]
-async fn cancelling_scan_restores_the_previously_running_engine() {
+async fn cancelling_scan_restores_the_previously_running_strategy() {
     let (tester, runner, _tmp) = fixture(&[("prior", &[Some(20); 3])]);
-    let prior = candidate("prior", EngineKind::Zapret1);
+    let prior = candidate("prior");
     runner.0.lock().unwrap().active = Some(prior.clone());
     let cancel = tester.cancel.clone();
     let results = tester
         .test_all(
-            vec![prior, candidate("next", EngineKind::Zapret2)],
+            vec![prior, candidate("next")],
             Box::new(|_| {}),
             Box::new(move |index, _, _| {
                 if index == 2 {
@@ -407,7 +396,7 @@ async fn cancelling_scan_restores_the_previously_running_engine() {
 #[tokio::test]
 async fn cancelling_during_a_probe_discards_partial_score_and_restores_prior() {
     let (mut tester, runner, _tmp) = fixture(&[]);
-    let prior = candidate("prior", EngineKind::Zapret1);
+    let prior = candidate("prior");
     runner.0.lock().unwrap().active = Some(prior.clone());
     let cancel = tester.cancel.clone();
     let observed = runner.clone();
@@ -415,7 +404,7 @@ async fn cancelling_during_a_probe_discards_partial_score_and_restores_prior() {
         if observed.0.lock().unwrap().active.is_some() {
             cancel.store(true, Ordering::SeqCst);
         }
-        vec![Some(10); 3]
+        samples_to_results(&[Some(10); 3])
     }));
     let result = tester
         .auto_engage(vec![prior], Box::new(|_, _, _| {}))
@@ -430,9 +419,9 @@ async fn cancelling_during_a_probe_discards_partial_score_and_restores_prior() {
 }
 
 #[tokio::test]
-async fn stop_error_never_starts_next_engine_and_restores_prior_after_cleanup() {
+async fn stop_error_never_starts_next_candidate_and_restores_prior_after_cleanup() {
     let (tester, runner, _tmp) = fixture(&[("prior", &[Some(20); 3])]);
-    let prior = candidate("prior", EngineKind::Zapret1);
+    let prior = candidate("prior");
     {
         let mut state = runner.0.lock().unwrap();
         state.active = Some(prior.clone());
@@ -440,10 +429,7 @@ async fn stop_error_never_starts_next_engine_and_restores_prior_after_cleanup() 
         state.fail_stop = Some(2);
     }
     let error = tester
-        .auto_engage(
-            vec![prior, candidate("other", EngineKind::Zapret2)],
-            Box::new(|_, _, _| {}),
-        )
+        .auto_engage(vec![prior, candidate("other")], Box::new(|_, _, _| {}))
         .await
         .unwrap_err();
     assert!(error.to_string().contains("stop failed"));
@@ -457,10 +443,7 @@ async fn process_that_exited_does_not_receive_a_successful_baseline_score() {
     let (tester, runner, _tmp) = fixture(&[("", &[Some(10); 3])]);
     runner.0.lock().unwrap().exit_on_start = true;
     let result = tester
-        .auto_engage(
-            vec![candidate("crashed", EngineKind::Zapret2)],
-            Box::new(|_, _, _| {}),
-        )
+        .auto_engage(vec![candidate("crashed")], Box::new(|_, _, _| {}))
         .await
         .unwrap();
     assert!(matches!(result, AutoEngageOutcome::NoneWorking));
@@ -472,7 +455,7 @@ async fn successful_explicit_scan_returns_ranking_and_leaves_start_to_orchestrat
     let (tester, runner, _tmp) = fixture(&[("only", &[Some(12); 3])]);
     let results = tester
         .test_all(
-            vec![candidate("only", EngineKind::Zapret2)],
+            vec![candidate("only")],
             Box::new(|_| {}),
             Box::new(|_, _, _| {}),
         )
@@ -484,14 +467,14 @@ async fn successful_explicit_scan_returns_ranking_and_leaves_start_to_orchestrat
 }
 
 #[tokio::test]
-async fn baseline_progress_does_not_claim_an_engine_is_starting() {
-    let (tester, runner, _tmp) = fixture(&[("zapret2:only", &[Some(12); 3])]);
+async fn baseline_progress_does_not_claim_a_candidate_is_starting() {
+    let (tester, runner, _tmp) = fixture(&[("only", &[Some(12); 3])]);
     let progress = Arc::new(Mutex::new(Vec::new()));
     let captured = progress.clone();
     let observed = runner.clone();
     tester
         .test_all(
-            vec![candidate("zapret2:only", EngineKind::Zapret2)],
+            vec![candidate("only")],
             Box::new(|_| {}),
             Box::new(move |index, _, id| {
                 if index > 0 {
@@ -510,55 +493,58 @@ async fn baseline_progress_does_not_claim_an_engine_is_starting() {
         .unwrap();
     assert_eq!(
         *progress.lock().unwrap(),
-        [(0, String::new()), (1, "zapret2:only".into())]
+        [(0, String::new()), (1, "only".into())]
     );
 }
 
 #[tokio::test]
-async fn real_loopback_probes_keep_endpoint_identity_and_accept_http_error_responses() {
+async fn real_loopback_checks_use_head_and_accept_errors_and_redirects() {
     use tokio::io::AsyncWriteExt;
 
-    let (mut tester, _runner, _tmp) = fixture(&[]);
-    tester.probe_override = None;
+    let (_tester, _runner, tmp) = fixture(&[]);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    std::fs::write(tmp.path().join("utils/targets.txt"), format!(
+        "closed = \"http://{address}/closed\"\nresponse = \"http://{address}/response\"\nredirect = \"http://{address}/redirect\"\n"
+    )).unwrap();
     let server = tokio::spawn(async move {
-        for _ in 0..2 {
+        for _ in 0..3 {
             let (mut socket, _) = listener.accept().await.unwrap();
-            if read_request(&mut socket).await.contains("/response ") {
+            let request = read_request(&mut socket).await;
+            assert!(request.starts_with("HEAD "), "{request}");
+            if request.contains("/response ") {
                 socket
                     .write_all(
                         b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     )
                     .await
                     .unwrap();
+            } else if request.contains("/redirect ") {
+                socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/unreachable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
             }
-            // The other request is closed before receiving any HTTP response.
         }
     });
-    let samples = tester
-        .probe_endpoints(
-            &[
-                format!("http://{address}/closed"),
-                format!("http://{address}/response"),
-            ],
-            &AtomicBool::new(false),
-        )
-        .await
-        .unwrap();
+    let probe = StandardProbe::load(tmp.path()).unwrap();
+    let samples = probe.run(&AtomicBool::new(false)).await.unwrap();
     server.await.unwrap();
-    assert!(samples[0].is_none());
-    assert!(samples[1].is_some());
+    assert_eq!(samples.http[0], HttpCheck::Failed);
+    assert!(matches!(samples.http[1], HttpCheck::Reachable(_)));
+    assert!(matches!(samples.http[2], HttpCheck::Reachable(_)));
+    assert_eq!((samples.stats.ping_ok, samples.stats.ping_total), (3, 3));
 }
 
 #[tokio::test]
-async fn cancelling_real_loopback_probe_joins_tasks_and_closes_connections() {
+async fn cancelling_real_loopback_probe_closes_the_curl_connection() {
     use tokio::io::AsyncReadExt;
 
-    let (mut tester, _runner, _tmp) = fixture(&[]);
-    tester.probe_override = None;
+    let (_tester, _runner, tmp) = fixture(&[]);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    std::fs::write(
+        tmp.path().join("utils/targets.txt"),
+        format!("pending = \"http://{address}/pending\""),
+    )
+    .unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let server_cancel = cancel.clone();
     let server = tokio::spawn(async move {
@@ -571,13 +557,43 @@ async fn cancelling_real_loopback_probe_joins_tasks_and_closes_connections() {
             .expect("cancelled HTTP task must release the socket");
         assert!(matches!(read, Ok(0) | Err(_)));
     });
-    let samples = tokio::time::timeout(
-        Duration::from_secs(2),
-        tester.probe_endpoints(&[format!("http://{address}/pending")], &cancel),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let probe = StandardProbe::load(tmp.path()).unwrap();
+    let samples = tokio::time::timeout(Duration::from_secs(3), probe.run(&cancel))
+        .await
+        .unwrap()
+        .unwrap();
     server.await.unwrap();
-    assert_eq!(samples, vec![None]);
+    assert!(samples.http.is_empty());
+}
+
+#[test]
+fn supported_checks_and_ping_determine_score_and_rank() {
+    use crate::contracts::WindowsProbeStats;
+
+    let baseline = samples_to_results(&[Some(3), Some(3), None]);
+    let measured = ProbeResults {
+        http: vec![
+            HttpCheck::Reachable(30),
+            HttpCheck::Unsupported,
+            HttpCheck::Failed,
+        ],
+        stats: WindowsProbeStats {
+            unsupported: 1,
+            ping_ok: 4,
+            ping_total: 5,
+            start_failed: false,
+        },
+    };
+    let other = samples_to_results(&[Some(1), None, None]);
+    let mut results = vec![
+        score(&candidate("faster"), &baseline, &other),
+        score(&candidate("ping"), &baseline, &measured),
+    ];
+    rank_results(&mut results);
+    assert_eq!(results[0].id, "ping");
+    assert_eq!((results[0].ok, results[0].total), (1, 2));
+    assert_eq!(
+        results[0].regressed, 0,
+        "unsupported TLS is excluded from the comparison"
+    );
 }

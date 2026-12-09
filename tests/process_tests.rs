@@ -1,6 +1,6 @@
 #![cfg(windows)]
 
-use zapret_ui::contracts::{Category, EngineKind, RunningMode, Strategy};
+use zapret_ui::contracts::{Category, RunningMode, Strategy};
 use zapret_ui::ports::{Runner, ServiceCtl};
 use zapret_ui::zapret::elevation::is_elevated;
 use zapret_ui::zapret::process::ProcessRunner;
@@ -87,7 +87,6 @@ fn main() {
 
     // Mock strategy
     let strategy = Strategy {
-        engine: EngineKind::Zapret1,
         id: "test_strategy".to_string(),
         display_name: "Test Strategy".to_string(),
         category: Category::Other,
@@ -172,7 +171,6 @@ fn main() {
         .with_service_name("zapret-test-service".to_string());
 
     let strategy = Strategy {
-        engine: EngineKind::Zapret1,
         id: "test_service_strategy".to_string(),
         display_name: "Test Service Strategy".to_string(),
         category: Category::Other,
@@ -222,36 +220,6 @@ fn main() {
 }
 
 #[tokio::test]
-async fn zapret2_requires_its_own_executable_and_rejects_zapret1_arguments() {
-    let temp = tempfile::tempdir().unwrap();
-    let runner = ProcessRunner::new_for_engine(temp.path().to_path_buf(), EngineKind::Zapret2)
-        .with_service_name("zapret2-test-missing-executable".into())
-        .with_tcp_preflight(false)
-        .with_interceptor_guard(false);
-    let mut strategy = Strategy {
-        engine: EngineKind::Zapret2,
-        id: "zapret2:test".into(),
-        display_name: "test".into(),
-        category: Category::Other,
-        description: String::new(),
-        winws_args: vec![],
-        requires_lists: vec![],
-    };
-    std::fs::write(temp.path().join("winws.exe"), b"not zapret2").unwrap();
-    let err = runner.start(&strategy).await.unwrap_err();
-    assert!(err.to_string().contains("winws2.exe not found"));
-    assert!(!runner.detect_running().await.installed);
-    strategy.engine = EngineKind::Zapret1;
-    assert!(runner
-        .start(&strategy)
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("different engine"));
-    assert_eq!(runner.detect_running().await.active_engine, None);
-}
-
-#[tokio::test]
 async fn zapret2_process_uses_bin_directory_arguments_and_stops_cleanly() {
     let temp = tempfile::tempdir().unwrap();
     let bin = temp.path().join("bin");
@@ -276,13 +244,12 @@ fn main() {
         .status()
         .unwrap();
     assert!(compiled.success());
-    let runner = ProcessRunner::new_for_engine(temp.path().to_path_buf(), EngineKind::Zapret2)
+    let runner = ProcessRunner::new(temp.path().to_path_buf())
         .with_service_name("zapret2-test-process-lifecycle".into())
         .with_tcp_preflight(false)
         .with_interceptor_guard(false);
     let strategy = Strategy {
-        engine: EngineKind::Zapret2,
-        id: "zapret2:lua-test".into(),
+        id: "lua-test".into(),
         display_name: "test".into(),
         category: Category::Other,
         description: String::new(),
@@ -306,7 +273,7 @@ fn main() {
     runner.stop().await.unwrap();
     assert_eq!(observed.unwrap(), strategy.winws_args.join("\n"));
     assert_eq!(running.winws_pid, Some(pid));
-    assert_eq!(running.active_engine, Some(EngineKind::Zapret2));
+    assert_eq!(running.active_executable, Some("winws2.exe"));
     assert_eq!(running.active_strategy, Some(strategy.id));
     assert_eq!(
         runner.detect_running().await.running_mode,
@@ -343,7 +310,6 @@ async fn start_refuses_an_unmanaged_interceptor_without_terminating_it() {
         .with_service_name("zapret-test-unmanaged-interceptor".into())
         .with_tcp_preflight(false);
     let strategy = Strategy {
-        engine: EngineKind::Zapret1,
         id: "test".into(),
         display_name: "test".into(),
         category: Category::Other,
@@ -378,13 +344,12 @@ async fn zapret2_start_reports_immediate_exit_instead_of_a_running_pid() {
         .status()
         .unwrap()
         .success());
-    let runner = ProcessRunner::new_for_engine(temp.path().into(), EngineKind::Zapret2)
+    let runner = ProcessRunner::new(temp.path().into())
         .with_service_name("zapret2-test-early-exit".into())
         .with_tcp_preflight(false)
         .with_interceptor_guard(false);
     let strategy = Strategy {
-        engine: EngineKind::Zapret2,
-        id: "zapret2:invalid".into(),
+        id: "invalid".into(),
         display_name: "invalid".into(),
         category: Category::Other,
         description: String::new(),
@@ -399,6 +364,6 @@ async fn zapret2_start_reports_immediate_exit_instead_of_a_running_pid() {
     assert!(error.contains("23"), "{error}");
     let status = runner.detect_running().await;
     assert_eq!(status.running_mode, RunningMode::None);
-    assert_eq!(status.active_engine, None);
+    assert_eq!(status.active_executable, None);
     assert_eq!(status.winws_pid, None);
 }

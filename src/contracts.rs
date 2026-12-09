@@ -1,70 +1,10 @@
-/// Engine identity travels with a strategy; legacy presets remain zapret1.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum EngineKind {
-    #[default]
-    Zapret1,
-    Zapret2,
-}
-
-impl EngineKind {
-    pub fn slug(self) -> &'static str {
-        match self {
-            Self::Zapret1 => "zapret1",
-            Self::Zapret2 => "zapret2",
-        }
-    }
-
-    pub fn for_strategy_id(id: &str) -> Self {
-        if id.starts_with("zapret2:") {
-            Self::Zapret2
-        } else {
-            Self::Zapret1
-        }
-    }
-}
-
-/// Windows core selection. Defaults preserve existing installations.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum EngineMode {
-    #[default]
-    Zapret1,
-    Zapret2,
-    Auto,
-}
-
-impl EngineMode {
-    pub fn slug(self) -> &'static str {
-        match self {
-            Self::Zapret1 => "zapret1",
-            Self::Zapret2 => "zapret2",
-            Self::Auto => "auto",
-        }
-    }
-    pub fn from_slug(value: &str) -> Self {
-        match value {
-            "zapret2" => Self::Zapret2,
-            "auto" => Self::Auto,
-            _ => Self::Zapret1,
-        }
-    }
-    pub fn includes(self, engine: EngineKind) -> bool {
-        self == Self::Auto
-            || matches!(
-                (self, engine),
-                (Self::Zapret1, EngineKind::Zapret1) | (Self::Zapret2, EngineKind::Zapret2)
-            )
-    }
-}
-
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Strategy {
-    #[serde(default)]
-    pub engine: EngineKind,
-    pub id: String, // ".bat" filename without extension, e.g. "general (ALT2)"
+    pub id: String,           // ".bat" filename without extension, e.g. "general (ALT2)"
     pub display_name: String, // human-friendly name
     pub category: Category,
     pub description: String,
-    pub winws_args: Vec<String>, // ready-to-run argv for winws.exe (paths already resolved)
+    pub winws_args: Vec<String>, // ready-to-run argv for the Windows core (paths already resolved)
     pub requires_lists: Vec<String>, // hostlist files the strategy references
 }
 
@@ -96,7 +36,7 @@ pub fn split_alt(id: &str) -> (String, String) {
 /// Game filter mode — controls the `%GameFilter%`/`%GameFilterTCP%`/`%GameFilterUDP%`
 /// port-range substitution in the `.bat` presets, mirroring `service.bat`'s
 /// `utils\game_filter.enabled` flag. When disabled the ports collapse to `12`
-/// (a no-op marker); when enabled the chosen protocol(s) cover `1024-65535`.
+/// (a no-op marker). Enabled protocols use their saved ranges or `1024-65535`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GameFilterMode {
     #[default]
@@ -107,31 +47,7 @@ pub enum GameFilterMode {
 }
 
 impl GameFilterMode {
-    /// The full port range applied when the filter is on for a protocol.
-    const RANGE: &'static str = "1024-65535";
-    /// The "off" marker value `service.bat` uses (an unused high port).
-    const OFF: &'static str = "12";
-
-    pub fn tcp_value(&self) -> &'static str {
-        match self {
-            Self::All | Self::Tcp => Self::RANGE,
-            _ => Self::OFF,
-        }
-    }
-    pub fn udp_value(&self) -> &'static str {
-        match self {
-            Self::All | Self::Udp => Self::RANGE,
-            _ => Self::OFF,
-        }
-    }
-    /// `%GameFilter%` is the range whenever the filter is enabled in any mode.
-    pub fn generic_value(&self) -> &'static str {
-        match self {
-            Self::Disabled => Self::OFF,
-            _ => Self::RANGE,
-        }
-    }
-    /// Slug stored in the flag file and exchanged with the UI.
+    /// Slug exchanged with the UI.
     pub fn slug(&self) -> &'static str {
         match self {
             Self::Disabled => "off",
@@ -187,6 +103,7 @@ impl IpsetMode {
 #[derive(Clone, Debug, Default)]
 pub struct MaintenanceStatus {
     pub game_filter: GameFilterMode,
+    pub youtube_ws_mode: Option<String>,
     pub ipset_mode: IpsetMode,
     /// Non-empty line count of `ipset-all.txt`, for display.
     pub ipset_lines: u32,
@@ -223,8 +140,6 @@ pub struct HostsCheck {
 
 #[derive(Clone, Debug)]
 pub enum BackendCmd {
-    SetEngineMode(EngineMode),
-    SetZapret2Enabled(bool),
     InstallAndEngage,
     Quit,
     Install,
@@ -261,6 +176,7 @@ pub enum BackendCmd {
     CancelTest,
     /// Persist the game-filter mode (writes `utils\game_filter.enabled`).
     SetGameFilter(GameFilterMode),
+    SetYoutubeWs(String),
     /// Switch `ipset-all.txt` between any/none/loaded.
     SetIpsetMode(IpsetMode),
     /// Download the latest ipset list into `lists\ipset-all.txt`.
@@ -305,18 +221,18 @@ pub enum AutoEngageOutcome {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StrategyTestResult {
     #[serde(default)]
-    pub engine: EngineKind,
-    #[serde(default)]
     pub baseline_ok: u32,
     #[serde(default)]
     pub improved: u32,
     #[serde(default)]
     pub regressed: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_checks: Option<WindowsProbeStats>,
     pub id: String,
     pub display_name: String,
-    /// Number of endpoints that became reachable with this strategy.
+    /// Number of successful HTTP/TLS checks.
     pub ok: u32,
-    /// Total number of endpoints checked.
+    /// Number of supported HTTP/TLS checks.
     pub total: u32,
     /// Average latency (ms) over the reachable endpoints; 0 when none passed.
     pub avg_latency_ms: u32,
@@ -324,18 +240,17 @@ pub struct StrategyTestResult {
     pub rank: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WindowsProbeStats {
+    pub unsupported: u32,
+    pub ping_ok: u32,
+    pub ping_total: u32,
+    pub start_failed: bool,
+}
+
 impl StrategyTestResult {
     pub fn eligible(&self) -> bool {
-        #[cfg(windows)]
-        {
-            self.ok > 0
-                && ((self.baseline_ok == self.total && self.regressed == 0)
-                    || self.improved > self.regressed)
-        }
-        #[cfg(not(windows))]
-        {
-            self.ok > 0
-        }
+        self.ok > 0
     }
 }
 
@@ -362,8 +277,6 @@ pub enum UiEvent {
         total: u32,
     },
     ScanFinished,
-    Zapret2Enabled(bool),
-    EngineMode(EngineMode),
     TelegramStatus(TelegramProxyStatus),
     TelegramSettings(TelegramProxySettings),
     TelegramError(String),
@@ -423,6 +336,7 @@ pub enum UiEvent {
     AutoEngageFailed,
     /// Current state of the zapret filter toggles (game filter + ipset).
     Maintenance(MaintenanceStatus),
+    ClearTestResults,
     /// Outcome of a one-shot maintenance action, for inline UI feedback.
     /// `kind` is `"ipset"` or `"hosts"`.
     MaintenanceResult {
@@ -456,7 +370,8 @@ pub enum UiEvent {
 
 #[derive(Clone, Debug, Default)]
 pub struct RuntimeStatus {
-    pub active_engine: Option<EngineKind>,
+    pub active_executable: Option<&'static str>,
+    pub core_executable: Option<&'static str>,
     pub installed: bool,
     pub installed_version: Option<String>,
     pub running_mode: RunningMode,
