@@ -478,6 +478,15 @@ mod tests {
         let dir = PathBuf::from(r"C:\zap");
         let args = parse_winws_args(&content, &dir, &legacy(GameFilterMode::Disabled))
             .expect("should parse");
+        let dir = std::path::absolute(dir).unwrap();
+        let list = format!(
+            "--hostlist={}\\list-general.txt",
+            dir.join("lists").display()
+        );
+        let fake = format!(
+            "--dpi-desync-fake-quic={}\\quic_initial_www_google_com.bin",
+            dir.join("bin").display()
+        );
         // No unresolved batch variables / stray quotes remain
         for a in &args {
             assert!(!a.contains('%'), "unresolved var in: {a}");
@@ -498,16 +507,11 @@ mod tests {
         );
         // hostlist points at our absolute lists dir
         assert!(
-            args.iter()
-                .any(|a| a.contains(r"C:\zap\lists\list-general.txt")),
+            args.contains(&list),
             "no resolved list-general path; args={args:?}"
         );
         // bin files resolved
-        assert!(
-            args.iter()
-                .any(|a| a.contains(r"C:\zap\bin\quic_initial_www_google_com.bin")),
-            "no resolved bin path"
-        );
+        assert!(args.contains(&fake), "no resolved bin path");
         // The start/min prefix must be gone
         assert!(
             !args
@@ -564,19 +568,16 @@ mod tests {
     #[test]
     fn substitutes_batch_vars_case_insensitively() {
         let content = "\"%bin%winws.exe\" --hostlist=\"%lists%list-general.txt\" --wf-tcp=%gamefiltertcp%\r\n";
-        let args = parse_winws_args(
-            content,
-            &PathBuf::from(r"C:\zap"),
-            &legacy(GameFilterMode::Tcp),
-        )
-        .unwrap();
+        let dir = std::path::absolute(PathBuf::from(r"C:\zap")).unwrap();
+        let args = parse_winws_args(content, &dir, &legacy(GameFilterMode::Tcp)).unwrap();
         assert!(
             args.iter().all(|a| !a.contains('%')),
             "unresolved vars: {args:?}"
         );
-        assert!(args
-            .iter()
-            .any(|a| a.contains(r"C:\zap\lists\list-general.txt")));
+        assert!(args.contains(&format!(
+            "--hostlist={}\\list-general.txt",
+            dir.join("lists").display()
+        )));
         assert!(args.iter().any(|a| a == "--wf-tcp=1024-65535"));
     }
 }

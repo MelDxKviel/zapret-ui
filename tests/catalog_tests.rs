@@ -141,7 +141,7 @@ start "zapret: %~n0" /min "%BIN%winws2.exe" --wf-tcp-out=443,%GameFilterTCP% %Yo
         .any(|arg| arg == r"--lua-init=@..\lua\extra.lua"));
     assert!(args
         .iter()
-        .any(|arg| arg == &format!("--lua-init=@{}\\lua\\example.lua", dir.display())));
+        .any(|arg| arg == &format!("--lua-init=@{}\\example.lua", dir.join("lua").display())));
     assert!(args.iter().any(|arg| arg == "--name=WS profile"));
     assert_eq!(args.last().unwrap(), "--filter-udp=12");
 
