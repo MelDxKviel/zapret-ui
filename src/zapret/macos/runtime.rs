@@ -327,8 +327,11 @@ impl Runner for ProcessRunner {
     }
     async fn detect_running(&self) -> RuntimeStatus {
         let process = engine_process().await;
+        let installed = bundle::valid_payload(&self.install_dir);
         RuntimeStatus {
-            installed: bundle::valid_payload(&self.install_dir),
+            active_executable: process.map(|_| "utunws"),
+            core_executable: installed.then_some("utunws"),
+            installed,
             installed_version: std::fs::read_to_string(self.install_dir.join("version.txt"))
                 .ok()
                 .map(|s| s.trim().into()),
