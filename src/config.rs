@@ -83,8 +83,7 @@ pub struct AppConfig {
     /// `#[serde(default = ...)]` keeps older configs loadable (and defaulting to on).
     #[serde(default = "default_true")]
     pub notifications_enabled: bool,
-    /// Automatically start the last-used strategy when the app launches, using
-    /// the platform's runner. `#[serde(default)]` keeps older configs loadable.
+    /// Start the saved strategy on launch, or auto-select if it is unavailable.
     #[serde(default)]
     pub autoengage: bool,
     /// Automatic selection cache: the strategy a full auto-engage scan last proved

@@ -40,8 +40,37 @@ fn scan_display_survives_status_errors_and_partial_results_until_explicit_comple
 }
 
 #[test]
+fn startup_uses_saved_selection_without_scanning() {
+    let available = [strategy("first"), strategy("chosen")];
+    assert!(matches!(
+        startup_command(true, Some("chosen"), &available),
+        Some(BackendCmd::StartOnLaunch(id)) if id == "chosen"
+    ));
+}
+
+#[test]
+fn startup_scans_when_selection_is_missing_or_no_longer_installed() {
+    let available = [strategy("first")];
+    for saved in [None, Some(""), Some("removed")] {
+        assert!(matches!(
+            startup_command(true, saved, &available),
+            Some(BackendCmd::AutoEngageFresh)
+        ));
+    }
+}
+
+#[test]
+fn disabled_startup_neither_starts_nor_scans() {
+    let available = [strategy("chosen")];
+    for saved in [None, Some("chosen")] {
+        assert!(startup_command(false, saved, &available).is_none());
+    }
+}
+
+#[test]
 fn duplicate_core_requests_are_coalesced_and_stop_cancels_either_scan() {
     for cmd in [
+        BackendCmd::StartOnLaunch("general".into()),
         BackendCmd::AutoEngage,
         BackendCmd::AutoEngageFresh,
         BackendCmd::TestStrategies,

@@ -150,9 +150,11 @@ pub enum BackendCmd {
     /// Download the latest zapret-ui.exe, swap it in and relaunch.
     SelfUpdate,
     Start(String /* strategy_id */),
-    /// Connect on startup or from the tray; may reuse a verified strategy.
+    /// Start the saved selection only if the core is idle.
+    StartOnLaunch(String),
+    /// Connect from the tray; may reuse a verified strategy.
     AutoEngage,
-    /// Explicit user selection: run fresh candidate checks and stream results.
+    /// Run fresh candidate checks and stream results.
     AutoEngageFresh,
     /// Cancel an in-flight [`BackendCmd::AutoEngage`] (tap the dial again).
     CancelAutoEngage,

@@ -206,6 +206,22 @@ async fn tr_config(config: &Arc<RwLock<AppConfig>>, key: &str) -> String {
     crate::i18n::tr(lang, key)
 }
 
+fn startup_command(
+    enabled: bool,
+    saved: Option<&str>,
+    available: &[crate::contracts::Strategy],
+) -> Option<BackendCmd> {
+    if !enabled {
+        return None;
+    }
+    // The dashboard displays the first entry even when no choice was saved.
+    let selected = saved.filter(|id| available.iter().any(|s| s.id == *id));
+    Some(match selected {
+        Some(id) => BackendCmd::StartOnLaunch(id.to_owned()),
+        None => BackendCmd::AutoEngageFresh,
+    })
+}
+
 fn conflicts_with_running_test(cmd: &BackendCmd) -> bool {
     matches!(
         cmd,
@@ -214,6 +230,7 @@ fn conflicts_with_running_test(cmd: &BackendCmd) -> bool {
             | BackendCmd::SelfUpdate
             | BackendCmd::Update
             | BackendCmd::Start(_)
+            | BackendCmd::StartOnLaunch(_)
             | BackendCmd::AutoEngage
             | BackendCmd::AutoEngageFresh
             | BackendCmd::Stop
@@ -1584,11 +1601,11 @@ impl App {
 
         // Trigger initial refresh; only check for updates if the user wants it.
         let _ = self.cmd_tx.try_send(BackendCmd::RefreshStatus);
-        let (autoupdate, autoengage, last_strategy) = self
+        let (autoupdate, autoengage) = self
             .config
             .try_read()
-            .map(|c| (c.autoupdate_check, c.autoengage, c.last_strategy.clone()))
-            .unwrap_or((true, false, None));
+            .map(|c| (c.autoupdate_check, c.autoengage))
+            .unwrap_or((true, false));
         // Snapshot core startup preferences before Telegram can acquire the
         // config write lock to persist its settings. Its own startup is isolated
         // from core downloads and the app's Windows startup preference.
@@ -1600,13 +1617,8 @@ impl App {
                 let _ = self.cmd_tx.try_send(BackendCmd::CheckSelfUpdate);
             }
         }
-        // Auto-start the last-used strategy on launch when enabled.
-        if autoengage {
-            if cfg!(windows) {
-                let _ = self.cmd_tx.try_send(BackendCmd::AutoEngage);
-            } else if let Some(id) = last_strategy {
-                let _ = self.cmd_tx.try_send(BackendCmd::Start(id));
-            }
+        if let Some(cmd) = startup_command(autoengage, last_strategy.as_deref(), &available) {
+            let _ = self.cmd_tx.try_send(cmd);
         }
 
         // Push the embedded icon onto the native window as ICON_SMALL/ICON_BIG.
@@ -1682,6 +1694,18 @@ impl App {
                     continue;
                 };
                 retire_finished_scan(&mut scan_task, &cmd);
+                // Automatic actions must leave an existing process or service alone.
+                if matches!(
+                    cmd,
+                    BackendCmd::StartOnLaunch(_)
+                        | BackendCmd::AutoEngage
+                        | BackendCmd::AutoEngageFresh
+                ) && runner.detect_running().await.running_mode != RunningMode::None
+                {
+                    refresh_and_broadcast(&installer, &runner, &service_ctl, &state, &event_tx)
+                        .await;
+                    continue;
+                }
                 match cmd {
                     BackendCmd::Quit => {
                         auto_cancelled.store(true, Ordering::SeqCst);
@@ -1870,7 +1894,7 @@ impl App {
                             }
                         }
                     }
-                    BackendCmd::Start(strategy_id) => {
+                    BackendCmd::Start(strategy_id) | BackendCmd::StartOnLaunch(strategy_id) => {
                         if let Some(strategy) =
                             catalog.all().into_iter().find(|s| s.id == strategy_id)
                         {
@@ -1916,21 +1940,6 @@ impl App {
                         }
                     }
                     BackendCmd::AutoEngage | BackendCmd::AutoEngageFresh => {
-                        // Already running? Nothing to do — settle the status (the
-                        // dial is already "active").
-                        let status = runner.detect_running().await;
-                        if status.running_mode != RunningMode::None {
-                            refresh_and_broadcast(
-                                &installer,
-                                &runner,
-                                &service_ctl,
-                                &state,
-                                &event_tx,
-                            )
-                            .await;
-                            continue;
-                        }
-
                         // ── FAST PATH ──
                         // A remembered, previously-verified strategy: start it
                         // immediately (no probing up front, so the dial turns on at
